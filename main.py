@@ -1,5 +1,6 @@
 from __future__ import annotations
-import os, queue, threading
+import os, json, queue, shutil, tempfile, threading
+from datetime import datetime
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +15,12 @@ IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", "
 DEFAULT_THRESHOLD = 12
 HIGH_THRESHOLD = 6
 MAX_CANDIDATES = 5
+SESSION_FILENAME = "jihanki_image_review_session.json"
+REPLACEMENT_BACKUP_DIR = ".jihanki-reconciler-backups"
+TARGET_FORMATS = {
+    ".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP",
+    ".tif": "TIFF", ".tiff": "TIFF", ".bmp": "BMP",
+}
 THUMBNAIL_SIZE = (300, 300)
 
 @dataclass
@@ -38,11 +45,13 @@ class ReviewItem:
     decision: str = "pending"
     selected_index: int = 0
     decision_candidate_index: Optional[int] = None
+    replacement_backup: Optional[Path] = None
 
 
 def iter_images(root: Path):
     """Yield supported image files recursively, ignoring common tool folders."""
-    skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+    skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules",
+                 REPLACEMENT_BACKUP_DIR}
     for current, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
         for filename in sorted(files):
@@ -191,8 +200,273 @@ def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
         "", "Only CONFIRMED MAPPINGS should be used as approved filename replacements.",
         "Review suggestions are not confirmed matches.",
     ])
+    replaced = [item for item in confirmed if item.replacement_backup]
+    lines.extend(["", "WEBSITE CONTENT REPLACEMENTS", "-" * 72])
+    for item in replaced:
+        candidate = item.candidates[item.decision_candidate_index]
+        lines.append(
+            f"{site_labels[item.site.path]} <= {backup_labels[candidate.record.path]}"
+        )
+        lines.append(f"    Previous website file backup: {relative_name(item.replacement_backup, site_root)}")
+
+    lines.extend(["", "REVIEW SESSION", "-" * 72,
+                  f"Resume file: {SESSION_FILENAME}",
+                  "Review decisions are auto-saved as you work."])
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return report
+
+
+
+
+def session_path_for(site_root: Path) -> Path:
+    return site_root / SESSION_FILENAME
+
+
+def save_review_session(site_root: Path, backup_root: Path, items: list[ReviewItem],
+                        site_failures, backup_failures, site_total: int,
+                        backup_total: int, threshold: int) -> Path:
+    """Atomically persist candidate lists and human decisions for later resuming."""
+    payload = {
+        "version": 1,
+        "site_root": str(site_root.resolve()),
+        "backup_root": str(backup_root.resolve()),
+        "site_total": site_total,
+        "backup_total": backup_total,
+        "threshold": threshold,
+        "site_failures": [{"path": str(path), "error": error} for path, error in site_failures],
+        "backup_failures": [{"path": str(path), "error": error} for path, error in backup_failures],
+        "items": [
+            {
+                "site_path": str(item.site.path),
+                "suggestion": item.suggestion,
+                "decision": item.decision,
+                "selected_index": item.selected_index,
+                "decision_candidate_index": item.decision_candidate_index,
+                "replacement_backup": str(item.replacement_backup) if item.replacement_backup else None,
+                "candidates": [
+                    {
+                        "path": str(candidate.record.path),
+                        "phash_distance": candidate.phash_distance,
+                        "dhash_distance": candidate.dhash_distance,
+                        "score": candidate.score,
+                        "in_range": candidate.in_range,
+                    }
+                    for candidate in item.candidates
+                ],
+            }
+            for item in items
+        ],
+    }
+    site_root.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", newline="\n",
+            dir=site_root, prefix=".jihanki-session-", suffix=".tmp", delete=False
+        ) as stream:
+            temp_path = Path(stream.name)
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        os.replace(temp_path, session_path_for(site_root))
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+    return session_path_for(site_root)
+
+
+def load_review_session(site_root: Path, backup_root: Path):
+    """Load a compatible saved review session. Raises ValueError for invalid sessions."""
+    path = session_path_for(site_root)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("version") != 1:
+        raise ValueError("This review session uses an unsupported version.")
+    if Path(data.get("site_root", "")).resolve() != site_root.resolve():
+        raise ValueError("The saved session belongs to a different website-assets folder.")
+    if Path(data.get("backup_root", "")).resolve() != backup_root.resolve():
+        raise ValueError("The saved session belongs to a different iPhone backup folder.")
+
+    def checked_path(value: str, root: Path) -> Path:
+        candidate_path = Path(value).resolve()
+        try:
+            candidate_path.relative_to(root.resolve())
+        except ValueError as exc:
+            raise ValueError(f"Saved session contains a path outside its selected folder: {value}") from exc
+        return candidate_path
+
+    site_failures = [
+        (checked_path(entry["path"], site_root), entry["error"])
+        for entry in data.get("site_failures", [])
+    ]
+    backup_failures = [
+        (checked_path(entry["path"], backup_root), entry["error"])
+        for entry in data.get("backup_failures", [])
+    ]
+    items = []
+    for entry in data.get("items", []):
+        site_file = checked_path(entry["site_path"], site_root)
+        site_record = ImageRecord(site_file, None, None)
+        candidates = []
+        for candidate_data in entry.get("candidates", []):
+            candidate_file = checked_path(candidate_data["path"], backup_root)
+            candidate_record = ImageRecord(candidate_file, None, None)
+            candidates.append(Candidate(
+                candidate_record,
+                int(candidate_data["phash_distance"]),
+                int(candidate_data["dhash_distance"]),
+                int(candidate_data["score"]),
+                bool(candidate_data["in_range"]),
+            ))
+        decision = entry.get("decision", "pending")
+        if decision not in {"pending", "confirmed", "unmatched"}:
+            decision = "pending"
+        selected = int(entry.get("selected_index", 0))
+        if candidates:
+            selected = max(0, min(selected, len(candidates) - 1))
+        else:
+            selected = 0
+        confirmed_index = entry.get("decision_candidate_index")
+        if confirmed_index is not None:
+            confirmed_index = int(confirmed_index)
+            if confirmed_index < 0 or confirmed_index >= len(candidates):
+                confirmed_index = None
+                decision = "pending"
+        replacement_backup = entry.get("replacement_backup")
+        if replacement_backup:
+            replacement_backup = Path(replacement_backup).resolve()
+        items.append(ReviewItem(
+            site=site_record,
+            candidates=candidates,
+            suggestion=entry.get("suggestion", "NO MATCH"),
+            decision=decision,
+            selected_index=selected,
+            decision_candidate_index=confirmed_index,
+            replacement_backup=replacement_backup,
+        ))
+    return {
+        "items": items,
+        "site_failures": site_failures,
+        "backup_failures": backup_failures,
+        "site_total": int(data.get("site_total", len(items))),
+        "backup_total": int(data.get("backup_total", 0)),
+        "threshold": int(data.get("threshold", DEFAULT_THRESHOLD)),
+    }
+
+
+def replace_site_image(site_path: Path, backup_path: Path,
+                       site_root: Path, backup_root: Path) -> Path:
+    """Replace a website asset's image content, preserving its filename and extension.
+
+    A copy of the previous website asset is saved under
+    .jihanki-reconciler-backups before any replacement is attempted.
+    """
+    site_path = site_path.resolve()
+    backup_path = backup_path.resolve()
+    site_root = site_root.resolve()
+    backup_root = backup_root.resolve()
+    try:
+        site_path.relative_to(site_root)
+        backup_path.relative_to(backup_root)
+    except ValueError as exc:
+        raise ValueError("The selected files are not inside the chosen source folders.") from exc
+    if not site_path.is_file() or not backup_path.is_file():
+        raise FileNotFoundError("The website asset or selected iPhone original no longer exists.")
+    target_format = TARGET_FORMATS.get(site_path.suffix.lower())
+    if target_format is None:
+        raise ValueError(
+            f"Replacing {site_path.suffix or 'extensionless'} website assets is not supported. "
+            "Supported target formats: JPG, PNG, WebP, TIFF and BMP."
+        )
+
+    backup_relative = site_path.relative_to(site_root)
+    backup_folder = site_root / REPLACEMENT_BACKUP_DIR / backup_relative.parent
+    backup_folder.mkdir(parents=True, exist_ok=True)
+    saved_original = backup_folder / backup_relative.name
+    if saved_original.exists():
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        saved_original = backup_folder / f"{backup_relative.stem}.before-{stamp}{backup_relative.suffix}"
+        counter = 2
+        while saved_original.exists():
+            saved_original = backup_folder / (
+                f"{backup_relative.stem}.before-{stamp}-{counter}{backup_relative.suffix}"
+            )
+            counter += 1
+
+    temp_path = None
+    try:
+        # Preserve the old site file before creating replacement bytes.
+        shutil.copy2(site_path, saved_original)
+
+        with tempfile.NamedTemporaryFile(
+            "wb", dir=site_path.parent, prefix=".jihanki-replacement-",
+            suffix=site_path.suffix, delete=False
+        ) as temp_file:
+            temp_path = Path(temp_file.name)
+
+        with Image.open(backup_path) as source:
+            source.seek(0)
+            oriented = ImageOps.exif_transpose(source).copy()
+            source_format = source.format
+            source_info = dict(source.info)
+
+            if source_format == target_format:
+                # Exact format match: preserve the iPhone original byte-for-byte.
+                shutil.copy2(backup_path, temp_path)
+            else:
+                image = oriented
+                save_options = {}
+                icc_profile = source_info.get("icc_profile")
+                exif_data = source_info.get("exif")
+                if icc_profile:
+                    save_options["icc_profile"] = icc_profile
+                if exif_data and target_format in {"JPEG", "PNG", "WEBP", "TIFF"}:
+                    save_options["exif"] = exif_data
+
+                if target_format == "JPEG":
+                    if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
+                        rgba = image.convert("RGBA")
+                        background = Image.new("RGB", rgba.size, (255, 255, 255))
+                        background.paste(rgba, mask=rgba.getchannel("A"))
+                        image = background
+                    else:
+                        image = image.convert("RGB")
+                    save_options.update({"quality": 95, "optimize": True})
+                elif target_format == "PNG":
+                    if image.mode not in {"RGB", "RGBA", "L", "LA", "I", "I;16"}:
+                        image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+                    save_options["optimize"] = True
+                elif target_format == "WEBP":
+                    if image.mode not in {"RGB", "RGBA"}:
+                        image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+                    save_options.update({"quality": 95, "method": 6})
+                elif target_format == "TIFF":
+                    save_options["compression"] = "tiff_lzw"
+                elif target_format == "BMP":
+                    image = image.convert("RGB")
+                image.save(temp_path, format=target_format, **save_options)
+
+        os.replace(temp_path, site_path)
+        temp_path = None
+    except Exception:
+        # If the conversion/copy failed, restore the pre-operation file from its backup.
+        if saved_original.exists():
+            restore_temp = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    "wb", dir=site_path.parent, prefix=".jihanki-restore-",
+                    suffix=site_path.suffix, delete=False
+                ) as stream:
+                    restore_temp = Path(stream.name)
+                shutil.copy2(saved_original, restore_temp)
+                os.replace(restore_temp, site_path)
+            finally:
+                if restore_temp and restore_temp.exists():
+                    restore_temp.unlink(missing_ok=True)
+        raise
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+
+    return saved_original
 
 
 class PreviewPanel(ttk.LabelFrame):
@@ -236,6 +510,7 @@ class ReviewWindow:
         self.backup_labels = display_names(candidate_paths, backup_root)
         self.active_item_index: Optional[int] = None
         self.dirty = False
+        self.session_file = session_path_for(site_root)
         self.window = tk.Toplevel(parent)
         self.window.title("JIHANKI Image Reconciler — Visual Review")
         self.window.geometry("1450x850")
@@ -315,9 +590,17 @@ class ReviewWindow:
         ttk.Button(controls, text="Mark website image unmatched", command=self._mark_unmatched).pack(side="left", padx=6)
         ttk.Button(controls, text="Reset decision", command=self._reset_decision).pack(side="left")
         ttk.Button(controls, text="Next pending", command=self._next_pending).pack(side="left", padx=(18, 6))
+        self.copy_button = ttk.Button(
+            controls, text="Replace website file with confirmed original",
+            command=self._replace_confirmed, state="disabled"
+        )
+        self.copy_button.pack(side="left", padx=(12, 6))
         ttk.Button(controls, text="Save mapping log", command=self._save).pack(side="right")
-        self.status_var = tk.StringVar(value="Confirm matches or mark items unmatched, then save the mapping log.")
+        self.status_var = tk.StringVar(
+            value=f"Session auto-saves to {self.session_file.name}. Confirm a match before replacing website content."
+        )
         ttk.Label(outer, textvariable=self.status_var, foreground="#555555").pack(anchor="w", pady=(8, 0))
+        self._autosave_session()
 
     def _populate_items(self):
         for index, item in enumerate(self.items):
@@ -366,6 +649,7 @@ class ReviewWindow:
         else:
             self.detail_var.set("No backup candidates were indexed for this image.")
         self._refresh_summary()
+        self._update_copy_button()
 
     def _on_candidate_selected(self, _event=None):
         if self.active_item_index is None:
@@ -377,6 +661,8 @@ class ReviewWindow:
         item = self.items[self.active_item_index]
         item.selected_index = index
         self._show_candidate(item, index)
+        self._update_copy_button()
+        self._autosave_session()
 
     def _show_candidate(self, item, index):
         candidate = item.candidates[index]
@@ -384,6 +670,79 @@ class ReviewWindow:
         state = "within threshold" if candidate.in_range else "outside threshold"
         self.detail_var.set(f"Suggestion: {item.suggestion} · Candidate {index + 1}/{len(item.candidates)} · "
                             f"pHash: {candidate.phash_distance} · dHash: {candidate.dhash_distance} · {state}")
+
+    def _update_copy_button(self):
+        enabled = False
+        if self.active_item_index is not None:
+            item = self.items[self.active_item_index]
+            enabled = (
+                item.decision == "confirmed"
+                and item.decision_candidate_index is not None
+                and item.selected_index == item.decision_candidate_index
+                and item.site.path.is_file()
+                and item.candidates[item.decision_candidate_index].record.path.is_file()
+                and item.site.path.suffix.lower() in TARGET_FORMATS
+            )
+        self.copy_button.configure(state="normal" if enabled else "disabled")
+
+    def _autosave_session(self):
+        try:
+            save_review_session(
+                self.site_root, self.backup_root, self.items,
+                self.site_failures, self.backup_failures,
+                self.site_total, self.backup_total, self.threshold
+            )
+            self.dirty = False
+            return True
+        except Exception as exc:
+            self.dirty = True
+            self.status_var.set(f"Session autosave failed: {exc}")
+            return False
+
+    def _replace_confirmed(self):
+        if self.active_item_index is None:
+            return
+        item = self.items[self.active_item_index]
+        candidate_index = item.decision_candidate_index
+        if (item.decision != "confirmed" or candidate_index is None
+                or item.selected_index != candidate_index):
+            messagebox.showwarning(
+                APP_TITLE, "Confirm the currently selected candidate before replacing website content.",
+                parent=self.window
+            )
+            return
+        source = item.candidates[candidate_index].record.path
+        target = item.site.path
+        backup_folder = self.site_root / REPLACEMENT_BACKUP_DIR
+        answer = messagebox.askyesno(
+            APP_TITLE,
+            "Replace the image content of this website file with the selected iPhone original?\n\n"
+            f"WEBSITE FILE (keeps this filename):\n{target}\n\n"
+            f"IPHONE ORIGINAL:\n{source}\n\n"
+            f"The current website file will first be backed up under:\n{backup_folder}\n\n"
+            "This changes the website asset on disk. Continue?",
+            parent=self.window
+        )
+        if not answer:
+            return
+        try:
+            saved_original = replace_site_image(target, source, self.site_root, self.backup_root)
+        except Exception as exc:
+            messagebox.showerror(APP_TITLE, f"Could not replace website image:\n{exc}", parent=self.window)
+            return
+        item.replacement_backup = saved_original
+        self.dirty = True
+        self._autosave_session()
+        self.status_var.set(
+            f"Replaced {target.name}; previous content backed up to "
+            f"{relative_name(saved_original, self.site_root)}"
+        )
+        messagebox.showinfo(
+            APP_TITLE,
+            f"Website image content replaced. The filename and extension were preserved.\n\n"
+            f"Previous file backup:\n{saved_original}",
+            parent=self.window
+        )
 
     def _confirm(self):
         if self.active_item_index is None:
@@ -399,6 +758,8 @@ class ReviewWindow:
         self.dirty = True
         self._refresh_item_row(self.active_item_index)
         self._refresh_summary()
+        self._update_copy_button()
+        self._autosave_session()
         self.status_var.set(f"Confirmed: {item.site.path.name} → {item.candidates[item.selected_index].record.path.name}")
 
     def _mark_unmatched(self):
@@ -410,6 +771,8 @@ class ReviewWindow:
         self.dirty = True
         self._refresh_item_row(self.active_item_index)
         self._refresh_summary()
+        self._update_copy_button()
+        self._autosave_session()
         self.status_var.set(f"Marked unmatched: {item.site.path.name}")
 
     def _reset_decision(self):
@@ -421,6 +784,8 @@ class ReviewWindow:
         self.dirty = True
         self._refresh_item_row(self.active_item_index)
         self._refresh_summary()
+        self._update_copy_button()
+        self._autosave_session()
         self.status_var.set(f"Reset decision: {item.site.path.name}")
 
     def _next_pending(self):
@@ -445,7 +810,7 @@ class ReviewWindow:
         except OSError as exc:
             messagebox.showerror(APP_TITLE, f"Could not write report:\n{exc}", parent=self.window)
             return False
-        self.dirty = False
+        self._autosave_session()
         confirmed = sum(item.decision == "confirmed" for item in self.items)
         pending = sum(item.decision == "pending" for item in self.items)
         self.status_var.set(f"Saved {confirmed} confirmed mappings to {report}")
@@ -454,6 +819,13 @@ class ReviewWindow:
         return True
 
     def _close(self):
+        if not self._autosave_session():
+            if not messagebox.askyesno(
+                APP_TITLE,
+                "The review session could not be saved. Close anyway and lose the latest review changes?",
+                parent=self.window
+            ):
+                return
         if self.dirty:
             answer = messagebox.askyesnocancel(APP_TITLE,
                 "You have unsaved review decisions. Save the mapping log before closing?",
@@ -545,6 +917,37 @@ class ReconcilerApp:
         if site == backup or site in backup.parents or backup in site.parents:
             messagebox.showerror(APP_TITLE, "Choose separate folders that do not contain one another.")
             return
+
+        saved_session = session_path_for(site)
+        if saved_session.is_file():
+            choice = messagebox.askyesnocancel(
+                APP_TITLE,
+                "A saved review session exists for this website-assets folder.\n\n"
+                "YES: Resume previous review (including confirmed decisions).\n"
+                "NO: Start a fresh scan and replace the saved session when the new scan opens.\n"
+                "CANCEL: Do nothing.",
+            )
+            if choice is None:
+                return
+            if choice:
+                try:
+                    session = load_review_session(site, backup)
+                except Exception as exc:
+                    restart = messagebox.askyesno(
+                        APP_TITLE,
+                        f"Could not resume the saved session:\n{exc}\n\nStart a fresh scan instead?"
+                    )
+                    if not restart:
+                        return
+                else:
+                    self._review_window = ReviewWindow(
+                        self.root, site, backup, session["items"],
+                        session["site_failures"], session["backup_failures"],
+                        session["site_total"], session["backup_total"], session["threshold"]
+                    )
+                    self.status.set("Resumed saved review session.")
+                    return
+
         self.run_button.configure(state="disabled")
         self.progress.configure(value=0, maximum=100)
         self.log.configure(state="normal")
