@@ -228,6 +228,9 @@ class ReviewWindow:
         self.site_root, self.backup_root, self.items = site_root, backup_root, items
         self.site_failures, self.backup_failures = site_failures, backup_failures
         self.site_total, self.backup_total, self.threshold = site_total, backup_total, threshold
+        self.site_labels = display_names([item.site.path for item in items], site_root)
+        candidate_paths = [candidate.record.path for item in items for candidate in item.candidates]
+        self.backup_labels = display_names(candidate_paths, backup_root)
         self.active_item_index: Optional[int] = None
         self.dirty = False
         self.window = tk.Toplevel(parent)
@@ -262,7 +265,9 @@ class ReviewWindow:
         body.add(right, weight=5)
 
         ttk.Label(left, text="Website assets", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        self.site_tree = ttk.Treeview(left, columns=("status", "count"),
+        site_list_frame = ttk.Frame(left)
+        site_list_frame.pack(fill="both", expand=True, pady=(6, 0))
+        self.site_tree = ttk.Treeview(site_list_frame, columns=("status", "count"),
                                       show="tree headings", selectmode="browse")
         self.site_tree.heading("#0", text="Legacy filename")
         self.site_tree.heading("status", text="Status")
@@ -270,7 +275,10 @@ class ReviewWindow:
         self.site_tree.column("#0", width=220, minwidth=140)
         self.site_tree.column("status", width=110, minwidth=90)
         self.site_tree.column("count", width=65, anchor="center")
-        self.site_tree.pack(fill="both", expand=True, pady=(6, 0))
+        site_scroll = ttk.Scrollbar(site_list_frame, orient="vertical", command=self.site_tree.yview)
+        self.site_tree.configure(yscrollcommand=site_scroll.set)
+        self.site_tree.pack(side="left", fill="both", expand=True)
+        site_scroll.pack(side="right", fill="y")
         self.site_tree.bind("<<TreeviewSelect>>", self._on_site_selected)
 
         ttk.Label(center, text="Backup candidates (best first)", font=("Segoe UI", 10, "bold")).pack(anchor="w")
@@ -310,7 +318,7 @@ class ReviewWindow:
 
     def _populate_items(self):
         for index, item in enumerate(self.items):
-            self.site_tree.insert("", "end", iid=str(index), text=item.site.path.name,
+            self.site_tree.insert("", "end", iid=str(index), text=self.site_labels[item.site.path],
                                   values=(self._item_status(item), len(item.candidates)))
 
     def _item_status(self, item):
@@ -319,7 +327,7 @@ class ReviewWindow:
 
     def _refresh_item_row(self, index):
         item = self.items[index]
-        self.site_tree.item(str(index), text=item.site.path.name,
+        self.site_tree.item(str(index), text=self.site_labels[item.site.path],
                             values=(self._item_status(item), len(item.candidates)))
 
     def _refresh_summary(self):
@@ -340,7 +348,7 @@ class ReviewWindow:
         for row in self.candidate_tree.get_children():
             self.candidate_tree.delete(row)
         for index, candidate in enumerate(item.candidates):
-            self.candidate_tree.insert("", "end", iid=str(index), text=candidate.record.path.name,
+            self.candidate_tree.insert("", "end", iid=str(index), text=self.backup_labels[candidate.record.path],
                 values=(candidate.phash_distance, candidate.dhash_distance,
                         "IN RANGE" if candidate.in_range else "OUTSIDE"))
         self.site_preview.show_image(item.site.path)
@@ -557,9 +565,24 @@ class ReconcilerApp:
                 raise RuntimeError("No readable images were found in the iPhone backup folder.")
 
             self.events.put(("status", "Ranking visual candidates…"))
-            items = build_review_items(site_records, backup_records, threshold)
-            for index, item in enumerate(items, 1):
-                self.events.put(("match_progress", index, len(items), item.site.path.name))
+            items = []
+            for index, site_record in enumerate(site_records, 1):
+                items.append(build_review_items([site_record], backup_records, threshold)[0])
+                self.events.put(("match_progress", index, len(site_records), site_record.path.name))
+
+            best_paths = []
+            for item in items:
+                valid = [candidate for candidate in item.candidates if candidate.in_range]
+                if valid:
+                    best_paths.append(valid[0].record.path)
+            collisions = {path for path, count in Counter(best_paths).items() if count > 1}
+            for item in items:
+                valid = [candidate for candidate in item.candidates if candidate.in_range]
+                if valid and valid[0].record.path in collisions:
+                    item.suggestion = "AMBIGUOUS"
+            priority = {"AMBIGUOUS": 0, "REVIEW": 1, "HIGH": 2, "NO MATCH": 3}
+            items.sort(key=lambda item: (priority[item.suggestion], str(item.site.path).casefold()))
+
             self.events.put(("done", site, backup, items, site_failures, backup_failures,
                              site_total, backup_total, threshold))
         except Exception as exc:
