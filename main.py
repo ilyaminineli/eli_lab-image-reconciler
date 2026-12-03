@@ -10,6 +10,12 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageOps, ImageTk, UnidentifiedImageError
 import imagehash
 
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+except ImportError:
+    pass
+
 APP_TITLE = "JIHANKI Image Reconciler"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".heic", ".heif"}
 DEFAULT_THRESHOLD = 12
@@ -415,7 +421,7 @@ def replace_site_image(site_path: Path, backup_path: Path,
                 image = oriented
                 save_options = {}
                 icc_profile = source_info.get("icc_profile")
-                if icc_profile:
+                if icc_profile and target_format in {"JPEG", "PNG", "WEBP", "TIFF"}:
                     save_options["icc_profile"] = icc_profile
                 if target_format in {"JPEG", "PNG", "WEBP", "TIFF"}:
                     # Pixels were normalized via exif_transpose; reset the orientation

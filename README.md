@@ -73,7 +73,7 @@ Before replacement, the original website file is copied into:
 
 When the website and iPhone files use the same image format, the original file bytes are copied. When formats differ, Pillow converts the iPhone image to the website file's existing format. The iPhone backup is never changed.
 
-Supported replacement target formats: JPG/JPEG, PNG, WebP, TIFF and BMP. GIF and HEIC/HEIF website targets are not replaceable in this version. HEIC/HEIF source images can be read only when Pillow has an appropriate HEIF plugin installed.
+Supported replacement target formats: JPG/JPEG, PNG, WebP, TIFF and BMP. GIF and HEIC/HEIF website targets are not replaceable in this version. HEIC/HEIF source images are supported through the included `pillow-heif` dependency.
 
 ## Matching
 
@@ -83,7 +83,7 @@ Up to five candidates are shown. The app flags close alternatives and cases wher
 
 ## Supported formats
 
-Images: JPEG, PNG, WebP, TIFF, BMP, GIF (first frame), HEIC/HEIF when Pillow's optional HEIF plugin is installed.
+Images: JPEG, PNG, WebP, TIFF, BMP, GIF (first frame), HEIC/HEIF through `pillow-heif`.
 
 Videos are not scanned in this version.
 
