@@ -83,8 +83,11 @@ def relative_name(path: Path, root: Path) -> str:
 
 
 def display_names(paths: list[Path], root: Path) -> dict[Path, str]:
-    counts = Counter(path.name for path in paths)
-    return {path: path.name if counts[path.name] == 1 else relative_name(path, root) for path in paths}
+    # Keep root-level names short; include subfolder paths to disambiguate backup files.
+    return {
+        path: path.name if path.parent == root else relative_name(path, root)
+        for path in set(paths)
+    }
 
 
 def rank_candidates(site_record: ImageRecord, backup_records: list[ImageRecord],
@@ -441,13 +444,14 @@ class ReviewWindow:
                 self.threshold)
         except OSError as exc:
             messagebox.showerror(APP_TITLE, f"Could not write report:\n{exc}", parent=self.window)
-            return
+            return False
         self.dirty = False
         confirmed = sum(item.decision == "confirmed" for item in self.items)
         pending = sum(item.decision == "pending" for item in self.items)
         self.status_var.set(f"Saved {confirmed} confirmed mappings to {report}")
         messagebox.showinfo(APP_TITLE, f"Mapping log saved.\n\nConfirmed: {confirmed}\nPending: {pending}\n\n{report}",
                             parent=self.window)
+        return True
 
     def _close(self):
         if self.dirty:
@@ -456,8 +460,8 @@ class ReviewWindow:
                 parent=self.window)
             if answer is None:
                 return
-            if answer:
-                self._save()
+            if answer and not self._save():
+                return
         self.window.destroy()
 
 
