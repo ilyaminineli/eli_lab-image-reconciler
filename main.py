@@ -1,27 +1,20 @@
 from __future__ import annotations
-
-import os
-import threading
-import queue
-from dataclasses import dataclass
+import os, queue, threading
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps, ImageTk, UnidentifiedImageError
 import imagehash
 
-
 APP_TITLE = "JIHANKI Image Reconciler"
-IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff",
-    ".bmp", ".gif", ".heic", ".heif"
-}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".heic", ".heif"}
 DEFAULT_THRESHOLD = 12
 HIGH_THRESHOLD = 6
-
+MAX_CANDIDATES = 5
+THUMBNAIL_SIZE = (300, 300)
 
 @dataclass
 class ImageRecord:
@@ -29,24 +22,29 @@ class ImageRecord:
     phash: object
     dhash: object
 
+@dataclass
+class Candidate:
+    record: ImageRecord
+    phash_distance: int
+    dhash_distance: int
+    score: int
+    in_range: bool
 
 @dataclass
-class Match:
-    site: Path
-    backup: Optional[Path]
-    phash_distance: Optional[int]
-    dhash_distance: Optional[int]
-    confidence: str
+class ReviewItem:
+    site: ImageRecord
+    candidates: list[Candidate] = field(default_factory=list)
+    suggestion: str = "NO MATCH"
+    decision: str = "pending"
+    selected_index: int = 0
+    decision_candidate_index: Optional[int] = None
 
 
 def iter_images(root: Path):
-    """Yield image files recursively, ignoring hidden/system directories."""
+    """Yield supported image files recursively, ignoring common tool folders."""
     skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
     for current, dirs, files in os.walk(root):
-        dirs[:] = sorted(
-            d for d in dirs
-            if d not in skip_dirs and not d.startswith(".")
-        )
+        dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
         for filename in sorted(files):
             path = Path(current) / filename
             if path.suffix.lower() in IMAGE_EXTENSIONS:
@@ -58,29 +56,23 @@ def make_hashes(path: Path):
     with Image.open(path) as source:
         source.seek(0)
         image = ImageOps.exif_transpose(source).convert("RGB")
-        # Normalize extreme aspect ratios without changing source files.
         image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
         return imagehash.phash(image), imagehash.dhash(image)
 
 
 def index_folder(root: Path, progress_cb=None):
-    records: list[ImageRecord] = []
-    failures: list[tuple[Path, str]] = []
+    records, failures = [], []
     paths = list(iter_images(root))
-    total = len(paths)
-
     for index, path in enumerate(paths, 1):
         try:
-            phash, dhash = make_hashes(path)
-            records.append(ImageRecord(path, phash, dhash))
+            records.append(ImageRecord(path, *make_hashes(path)))
         except (OSError, UnidentifiedImageError, ValueError) as exc:
             failures.append((path, str(exc)))
         except Exception as exc:
             failures.append((path, f"{type(exc).__name__}: {exc}"))
         if progress_cb:
-            progress_cb(index, total, path.name)
-
-    return records, failures, total
+            progress_cb(index, len(paths), path.name)
+    return records, failures, len(paths)
 
 
 def relative_name(path: Path, root: Path) -> str:
@@ -90,32 +82,375 @@ def relative_name(path: Path, root: Path) -> str:
         return path.name
 
 
-def find_match(site_record: ImageRecord, backup_records: list[ImageRecord],
-               threshold: int) -> Match:
-    best = None
-    best_score = None
+def display_names(paths: list[Path], root: Path) -> dict[Path, str]:
+    counts = Counter(path.name for path in paths)
+    return {path: path.name if counts[path.name] == 1 else relative_name(path, root) for path in paths}
 
-    for candidate in backup_records:
-        pd = int(site_record.phash - candidate.phash)
-        dd = int(site_record.dhash - candidate.dhash)
-        # pHash has more influence; dHash helps break near-ties.
-        score = pd * 2 + dd
-        if best_score is None or score < best_score:
-            best_score = score
-            best = (candidate, pd, dd)
 
-    if best is None:
-        return Match(site_record.path, None, None, None, "NO MATCH")
+def rank_candidates(site_record: ImageRecord, backup_records: list[ImageRecord],
+                    threshold: int, limit: int = MAX_CANDIDATES) -> list[Candidate]:
+    ranked = []
+    for record in backup_records:
+        pd = int(site_record.phash - record.phash)
+        dd = int(site_record.dhash - record.dhash)
+        ranked.append(Candidate(record, pd, dd, pd * 2 + dd,
+                                pd <= threshold and dd <= threshold + 4))
+    ranked.sort(key=lambda item: (item.score, item.phash_distance, item.dhash_distance))
+    return ranked[:limit]
 
-    candidate, pd, dd = best
-    if pd <= HIGH_THRESHOLD and dd <= HIGH_THRESHOLD:
-        confidence = "HIGH"
-    elif pd <= threshold and dd <= threshold + 4:
-        confidence = "REVIEW"
-    else:
-        return Match(site_record.path, None, pd, dd, "NO MATCH")
 
-    return Match(site_record.path, candidate.path, pd, dd, confidence)
+def build_review_items(site_records: list[ImageRecord], backup_records: list[ImageRecord],
+                       threshold: int) -> list[ReviewItem]:
+    items = []
+    for site_record in site_records:
+        candidates = rank_candidates(site_record, backup_records, threshold)
+        in_range = [candidate for candidate in candidates if candidate.in_range]
+        if not in_range:
+            suggestion = "NO MATCH"
+        elif len(in_range) > 1 and (in_range[1].score - in_range[0].score) <= 5:
+            suggestion = "AMBIGUOUS"
+        elif in_range[0].phash_distance <= HIGH_THRESHOLD and in_range[0].dhash_distance <= HIGH_THRESHOLD:
+            suggestion = "HIGH"
+        else:
+            suggestion = "REVIEW"
+        items.append(ReviewItem(site_record, candidates, suggestion))
+
+    best_paths = []
+    for item in items:
+        valid = [candidate for candidate in item.candidates if candidate.in_range]
+        if valid:
+            best_paths.append(valid[0].record.path)
+    collisions = {path for path, count in Counter(best_paths).items() if count > 1}
+    for item in items:
+        valid = [candidate for candidate in item.candidates if candidate.in_range]
+        if valid and valid[0].record.path in collisions:
+            item.suggestion = "AMBIGUOUS"
+    priority = {"AMBIGUOUS": 0, "REVIEW": 1, "HIGH": 2, "NO MATCH": 3}
+    items.sort(key=lambda item: (priority[item.suggestion], str(item.site.path).casefold()))
+    return items
+
+
+def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
+                 site_failures, backup_failures, site_total: int,
+                 backup_total: int, threshold: int) -> Path:
+    report = site_root / "jihanki_image_matches.txt"
+    site_labels = display_names([item.site.path for item in items], site_root)
+    backup_paths = [candidate.record.path for item in items for candidate in item.candidates]
+    backup_labels = display_names(backup_paths, backup_root)
+    confirmed = [item for item in items if item.decision == "confirmed"
+                 and item.decision_candidate_index is not None]
+    pending = [item for item in items if item.decision == "pending"]
+    unmatched = [item for item in items if item.decision == "unmatched"]
+    no_candidate = [item for item in pending if item.suggestion == "NO MATCH"]
+
+    lines = [
+        "JIHANKI IMAGE RECONCILER", "=" * 72,
+        f"Website assets: {site_root}", f"iPhone backup:  {backup_root}",
+        f"Website images scanned: {site_total}", f"Backup images scanned:  {backup_total}",
+        f"pHash threshold: {threshold}", "",
+        "CONFIRMED MAPPINGS (legacy website file - original backup file)", "-" * 72,
+    ]
+    for item in confirmed:
+        candidate = item.candidates[item.decision_candidate_index]
+        lines.append(f"{site_labels[item.site.path]} - {backup_labels[candidate.record.path]}")
+
+    lines.extend(["", "PENDING REVIEW (suggestions only; not confirmed)", "-" * 72])
+    for item in pending:
+        if item.candidates:
+            candidate = item.candidates[item.selected_index]
+            backup_name = backup_labels[candidate.record.path]
+            lines.append(f"{site_labels[item.site.path]} - {backup_name} "
+                         f"[{item.suggestion}; pHash={candidate.phash_distance}; "
+                         f"dHash={candidate.dhash_distance}]")
+        else:
+            lines.append(f"{site_labels[item.site.path]} - [NO CANDIDATES]")
+
+    lines.extend(["", "MARKED UNMATCHED", "-" * 72])
+    lines.extend(site_labels[item.site.path] for item in unmatched)
+    lines.extend(["", "NO IN-RANGE CANDIDATE", "-" * 72])
+    lines.extend(site_labels[item.site.path] for item in no_candidate)
+    lines.extend(["", "UNREADABLE FILES", "-" * 72])
+    for path, error in site_failures:
+        lines.append(f"SITE  {relative_name(path, site_root)} :: {error}")
+    for path, error in backup_failures:
+        lines.append(f"BACKUP {relative_name(path, backup_root)} :: {error}")
+
+    lines.extend([
+        "", "SUMMARY", "-" * 72,
+        f"Confirmed mappings: {len(confirmed)}",
+        f"Pending review: {len(pending)}",
+        f"Marked unmatched: {len(unmatched)}",
+        f"Suggested HIGH: {sum(item.suggestion == 'HIGH' for item in items)}",
+        f"Suggested AMBIGUOUS: {sum(item.suggestion == 'AMBIGUOUS' for item in items)}",
+        f"Suggested REVIEW: {sum(item.suggestion == 'REVIEW' for item in items)}",
+        f"Suggested NO MATCH: {len(no_candidate)}",
+        f"Unreadable files: {len(site_failures) + len(backup_failures)}",
+        "", "Only CONFIRMED MAPPINGS should be used as approved filename replacements.",
+        "Review suggestions are not confirmed matches.",
+    ])
+    report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return report
+
+
+class PreviewPanel(ttk.LabelFrame):
+    def __init__(self, parent, title: str):
+        super().__init__(parent, text=title, padding=8)
+        self.image_label = ttk.Label(self, text="Select an image", anchor="center")
+        self.image_label.pack(fill="both", expand=True)
+        self.path_label = ttk.Label(self, text="", wraplength=300)
+        self.path_label.pack(fill="x", pady=(6, 0))
+        self.photo_ref = None
+
+    def show_image(self, path: Optional[Path]):
+        if path is None:
+            self.photo_ref = None
+            self.image_label.configure(image="", text="No image selected")
+            self.path_label.configure(text="")
+            return
+        try:
+            with Image.open(path) as source:
+                source.seek(0)
+                image = ImageOps.exif_transpose(source).convert("RGB")
+                image.thumbnail(THUMBNAIL_SIZE, Image.Resampling.LANCZOS)
+                self.photo_ref = ImageTk.PhotoImage(image)
+            self.image_label.configure(image=self.photo_ref, text="")
+            self.path_label.configure(text=str(path))
+        except Exception as exc:
+            self.photo_ref = None
+            self.image_label.configure(image="", text=f"Preview unavailable\n{exc}")
+            self.path_label.configure(text=str(path))
+
+
+class ReviewWindow:
+    def __init__(self, parent: tk.Tk, site_root: Path, backup_root: Path,
+                 items: list[ReviewItem], site_failures, backup_failures,
+                 site_total: int, backup_total: int, threshold: int):
+        self.site_root, self.backup_root, self.items = site_root, backup_root, items
+        self.site_failures, self.backup_failures = site_failures, backup_failures
+        self.site_total, self.backup_total, self.threshold = site_total, backup_total, threshold
+        self.active_item_index: Optional[int] = None
+        self.dirty = False
+        self.window = tk.Toplevel(parent)
+        self.window.title("JIHANKI Image Reconciler — Visual Review")
+        self.window.geometry("1450x850")
+        self.window.minsize(1120, 680)
+        self.window.protocol("WM_DELETE_WINDOW", self._close)
+        self._build_ui()
+        self._populate_items()
+        if self.items:
+            self.site_tree.selection_set("0")
+            self.site_tree.focus("0")
+            self._on_site_selected()
+
+    def _build_ui(self):
+        outer = ttk.Frame(self.window, padding=12)
+        outer.pack(fill="both", expand=True)
+        header = ttk.Frame(outer)
+        header.pack(fill="x", pady=(0, 10))
+        ttk.Label(header, text="Visual match review", font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        self.summary_var = tk.StringVar()
+        ttk.Label(header, textvariable=self.summary_var, foreground="#555555").pack(anchor="w")
+        self._refresh_summary()
+
+        body = ttk.Panedwindow(outer, orient="horizontal")
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body, padding=(0, 0, 8, 0))
+        center = ttk.Frame(body, padding=(8, 0, 8, 0))
+        right = ttk.Frame(body, padding=(8, 0, 0, 0))
+        body.add(left, weight=2)
+        body.add(center, weight=2)
+        body.add(right, weight=5)
+
+        ttk.Label(left, text="Website assets", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        self.site_tree = ttk.Treeview(left, columns=("status", "count"),
+                                      show="tree headings", selectmode="browse")
+        self.site_tree.heading("#0", text="Legacy filename")
+        self.site_tree.heading("status", text="Status")
+        self.site_tree.heading("count", text="Candidates")
+        self.site_tree.column("#0", width=220, minwidth=140)
+        self.site_tree.column("status", width=110, minwidth=90)
+        self.site_tree.column("count", width=65, anchor="center")
+        self.site_tree.pack(fill="both", expand=True, pady=(6, 0))
+        self.site_tree.bind("<<TreeviewSelect>>", self._on_site_selected)
+
+        ttk.Label(center, text="Backup candidates (best first)", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        self.candidate_tree = ttk.Treeview(center, columns=("phash", "dhash", "range"),
+                                           show="tree headings", selectmode="browse")
+        self.candidate_tree.heading("#0", text="iPhone backup file")
+        self.candidate_tree.heading("phash", text="pHash")
+        self.candidate_tree.heading("dhash", text="dHash")
+        self.candidate_tree.heading("range", text="Range")
+        self.candidate_tree.column("#0", width=230, minwidth=145)
+        self.candidate_tree.column("phash", width=55, anchor="center")
+        self.candidate_tree.column("dhash", width=55, anchor="center")
+        self.candidate_tree.column("range", width=85, anchor="center")
+        self.candidate_tree.pack(fill="both", expand=True, pady=(6, 0))
+        self.candidate_tree.bind("<<TreeviewSelect>>", self._on_candidate_selected)
+
+        previews = ttk.LabelFrame(right, text="Side-by-side comparison", padding=8)
+        previews.pack(fill="both", expand=True)
+        preview_row = ttk.Frame(previews)
+        preview_row.pack(fill="both", expand=True)
+        self.site_preview = PreviewPanel(preview_row, "Website version")
+        self.site_preview.pack(side="left", fill="both", expand=True, padx=(0, 5))
+        self.backup_preview = PreviewPanel(preview_row, "iPhone backup candidate")
+        self.backup_preview.pack(side="left", fill="both", expand=True, padx=(5, 0))
+        self.detail_var = tk.StringVar(value="Select a website image to inspect its candidate matches.")
+        ttk.Label(right, textvariable=self.detail_var, wraplength=600).pack(fill="x", pady=(8, 0))
+
+        controls = ttk.Frame(outer)
+        controls.pack(fill="x", pady=(12, 0))
+        ttk.Button(controls, text="Confirm selected candidate", command=self._confirm).pack(side="left")
+        ttk.Button(controls, text="Mark website image unmatched", command=self._mark_unmatched).pack(side="left", padx=6)
+        ttk.Button(controls, text="Reset decision", command=self._reset_decision).pack(side="left")
+        ttk.Button(controls, text="Next pending", command=self._next_pending).pack(side="left", padx=(18, 6))
+        ttk.Button(controls, text="Save mapping log", command=self._save).pack(side="right")
+        self.status_var = tk.StringVar(value="Confirm matches or mark items unmatched, then save the mapping log.")
+        ttk.Label(outer, textvariable=self.status_var, foreground="#555555").pack(anchor="w", pady=(8, 0))
+
+    def _populate_items(self):
+        for index, item in enumerate(self.items):
+            self.site_tree.insert("", "end", iid=str(index), text=item.site.path.name,
+                                  values=(self._item_status(item), len(item.candidates)))
+
+    def _item_status(self, item):
+        return "CONFIRMED" if item.decision == "confirmed" else (
+            "UNMATCHED" if item.decision == "unmatched" else item.suggestion)
+
+    def _refresh_item_row(self, index):
+        item = self.items[index]
+        self.site_tree.item(str(index), text=item.site.path.name,
+                            values=(self._item_status(item), len(item.candidates)))
+
+    def _refresh_summary(self):
+        confirmed = sum(item.decision == "confirmed" for item in self.items)
+        unmatched = sum(item.decision == "unmatched" for item in self.items)
+        pending = len(self.items) - confirmed - unmatched
+        ambiguous = sum(item.suggestion == "AMBIGUOUS" and item.decision == "pending"
+                        for item in self.items)
+        self.summary_var.set(f"{len(self.items)} website images · {ambiguous} ambiguous · "
+                             f"{confirmed} confirmed · {unmatched} unmatched · {pending} pending")
+
+    def _on_site_selected(self, _event=None):
+        selection = self.site_tree.selection()
+        if not selection:
+            return
+        self.active_item_index = int(selection[0])
+        item = self.items[self.active_item_index]
+        for row in self.candidate_tree.get_children():
+            self.candidate_tree.delete(row)
+        for index, candidate in enumerate(item.candidates):
+            self.candidate_tree.insert("", "end", iid=str(index), text=candidate.record.path.name,
+                values=(candidate.phash_distance, candidate.dhash_distance,
+                        "IN RANGE" if candidate.in_range else "OUTSIDE"))
+        self.site_preview.show_image(item.site.path)
+        self.backup_preview.show_image(None)
+        if item.candidates:
+            selected_index = item.decision_candidate_index if item.decision == "confirmed" else item.selected_index
+            selected_index = max(0, min(selected_index or 0, len(item.candidates) - 1))
+            item.selected_index = selected_index
+            self.candidate_tree.selection_set(str(selected_index))
+            self.candidate_tree.focus(str(selected_index))
+            self._show_candidate(item, selected_index)
+        else:
+            self.detail_var.set("No backup candidates were indexed for this image.")
+        self._refresh_summary()
+
+    def _on_candidate_selected(self, _event=None):
+        if self.active_item_index is None:
+            return
+        selection = self.candidate_tree.selection()
+        if not selection:
+            return
+        index = int(selection[0])
+        item = self.items[self.active_item_index]
+        item.selected_index = index
+        self._show_candidate(item, index)
+
+    def _show_candidate(self, item, index):
+        candidate = item.candidates[index]
+        self.backup_preview.show_image(candidate.record.path)
+        state = "within threshold" if candidate.in_range else "outside threshold"
+        self.detail_var.set(f"Suggestion: {item.suggestion} · Candidate {index + 1}/{len(item.candidates)} · "
+                            f"pHash: {candidate.phash_distance} · dHash: {candidate.dhash_distance} · {state}")
+
+    def _confirm(self):
+        if self.active_item_index is None:
+            return
+        item = self.items[self.active_item_index]
+        selection = self.candidate_tree.selection()
+        if not selection or not item.candidates:
+            messagebox.showwarning(APP_TITLE, "Select a backup candidate first.", parent=self.window)
+            return
+        item.selected_index = int(selection[0])
+        item.decision_candidate_index = item.selected_index
+        item.decision = "confirmed"
+        self.dirty = True
+        self._refresh_item_row(self.active_item_index)
+        self._refresh_summary()
+        self.status_var.set(f"Confirmed: {item.site.path.name} → {item.candidates[item.selected_index].record.path.name}")
+
+    def _mark_unmatched(self):
+        if self.active_item_index is None:
+            return
+        item = self.items[self.active_item_index]
+        item.decision = "unmatched"
+        item.decision_candidate_index = None
+        self.dirty = True
+        self._refresh_item_row(self.active_item_index)
+        self._refresh_summary()
+        self.status_var.set(f"Marked unmatched: {item.site.path.name}")
+
+    def _reset_decision(self):
+        if self.active_item_index is None:
+            return
+        item = self.items[self.active_item_index]
+        item.decision = "pending"
+        item.decision_candidate_index = None
+        self.dirty = True
+        self._refresh_item_row(self.active_item_index)
+        self._refresh_summary()
+        self.status_var.set(f"Reset decision: {item.site.path.name}")
+
+    def _next_pending(self):
+        if not self.items:
+            return
+        start = self.active_item_index + 1 if self.active_item_index is not None else 0
+        for index in list(range(start, len(self.items))) + list(range(0, start)):
+            if self.items[index].decision == "pending":
+                iid = str(index)
+                self.site_tree.selection_set(iid)
+                self.site_tree.focus(iid)
+                self.site_tree.see(iid)
+                self._on_site_selected()
+                return
+        messagebox.showinfo(APP_TITLE, "There are no pending items.", parent=self.window)
+
+    def _save(self):
+        try:
+            report = write_report(self.site_root, self.backup_root, self.items,
+                self.site_failures, self.backup_failures, self.site_total, self.backup_total,
+                self.threshold)
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"Could not write report:\n{exc}", parent=self.window)
+            return
+        self.dirty = False
+        confirmed = sum(item.decision == "confirmed" for item in self.items)
+        pending = sum(item.decision == "pending" for item in self.items)
+        self.status_var.set(f"Saved {confirmed} confirmed mappings to {report}")
+        messagebox.showinfo(APP_TITLE, f"Mapping log saved.\n\nConfirmed: {confirmed}\nPending: {pending}\n\n{report}",
+                            parent=self.window)
+
+    def _close(self):
+        if self.dirty:
+            answer = messagebox.askyesnocancel(APP_TITLE,
+                "You have unsaved review decisions. Save the mapping log before closing?",
+                parent=self.window)
+            if answer is None:
+                return
+            if answer:
+                self._save()
+        self.window.destroy()
 
 
 class ReconcilerApp:
@@ -124,65 +459,42 @@ class ReconcilerApp:
         self.root.title(APP_TITLE)
         self.root.geometry("780x560")
         self.root.minsize(680, 500)
-
         self.site_dir = tk.StringVar()
         self.backup_dir = tk.StringVar()
         self.threshold = tk.IntVar(value=DEFAULT_THRESHOLD)
         self.status = tk.StringVar(value="Choose the two folders to begin.")
         self.events: queue.Queue = queue.Queue()
         self.worker: Optional[threading.Thread] = None
-
         self._build_ui()
         self.root.after(100, self._poll_events)
 
     def _build_ui(self):
         outer = ttk.Frame(self.root, padding=18)
         outer.pack(fill="both", expand=True)
-
         ttk.Label(outer, text=APP_TITLE, font=("Segoe UI", 19, "bold")).pack(anchor="w")
-        ttk.Label(
-            outer,
-            text="Find original iPhone photos behind legacy website assets.",
-            foreground="#666666"
-        ).pack(anchor="w", pady=(2, 18))
-
+        ttk.Label(outer, text="Find original iPhone photos behind legacy website assets.",
+                  foreground="#666666").pack(anchor="w", pady=(2, 18))
         self._folder_row(outer, "Website assets folder", self.site_dir)
         self._folder_row(outer, "iPhone backup folder", self.backup_dir)
-
         options = ttk.LabelFrame(outer, text="Matching", padding=12)
         options.pack(fill="x", pady=(14, 12))
         ttk.Label(options, text="Maximum pHash distance:").pack(side="left")
-        ttk.Spinbox(
-            options, from_=0, to=32, width=5, textvariable=self.threshold
-        ).pack(side="left", padx=(8, 12))
-        ttk.Label(
-            options,
-            text="Lower is stricter. Start with 12; review candidates before refactoring.",
-            foreground="#666666"
-        ).pack(side="left")
-
+        ttk.Spinbox(options, from_=0, to=32, width=5, textvariable=self.threshold).pack(side="left", padx=(8, 12))
+        ttk.Label(options, text="Lower is stricter. Start with 12; review candidates before refactoring.",
+                  foreground="#666666").pack(side="left")
         safety = ttk.LabelFrame(outer, text="Safety", padding=12)
         safety.pack(fill="x")
-        ttk.Label(
-            safety,
-            text=(
-                "Read-only scan. Nothing is renamed, moved, deleted, or uploaded. "
-                "The report is written to the website assets folder."
-            ),
-            wraplength=700
-        ).pack(anchor="w")
-
+        ttk.Label(safety, text="Read-only scan. Nothing is renamed, moved, deleted, or uploaded. "
+                  "Only the mapping report is written to the website assets folder.",
+                  wraplength=700).pack(anchor="w")
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(18, 10))
-        self.run_button = ttk.Button(actions, text="Scan and generate mapping log", command=self.start)
+        self.run_button = ttk.Button(actions, text="Scan and review matches", command=self.start)
         self.run_button.pack(side="left")
-        self.open_button = ttk.Button(actions, text="Open report folder", command=self.open_report_folder)
-        self.open_button.pack(side="left", padx=8)
-
+        ttk.Button(actions, text="Open report folder", command=self.open_report_folder).pack(side="left", padx=8)
         self.progress = ttk.Progressbar(outer, mode="determinate")
         self.progress.pack(fill="x", pady=(8, 4))
         ttk.Label(outer, textvariable=self.status, wraplength=730).pack(anchor="w", pady=(4, 0))
-
         log_frame = ttk.LabelFrame(outer, text="Scan activity", padding=8)
         log_frame.pack(fill="both", expand=True, pady=(12, 0))
         self.log = tk.Text(log_frame, height=10, wrap="word", state="disabled", font=("Consolas", 9))
@@ -210,127 +522,46 @@ class ReconcilerApp:
         self.log.configure(state="disabled")
 
     def start(self):
-        site_text = self.site_dir.get().strip()
-        backup_text = self.backup_dir.get().strip()
+        site_text, backup_text = self.site_dir.get().strip(), self.backup_dir.get().strip()
         if not site_text or not backup_text:
             messagebox.showwarning(APP_TITLE, "Select both folders first.")
             return
-
-        site = Path(site_text).expanduser().resolve()
-        backup = Path(backup_text).expanduser().resolve()
+        site, backup = Path(site_text).expanduser().resolve(), Path(backup_text).expanduser().resolve()
         if not site.is_dir() or not backup.is_dir():
             messagebox.showerror(APP_TITLE, "Both selected paths must be existing folders.")
             return
         if site == backup or site in backup.parents or backup in site.parents:
-            messagebox.showerror(
-                APP_TITLE,
-                "Choose separate folders that do not contain one another. "
-                "This avoids indexing the same files in both collections."
-            )
+            messagebox.showerror(APP_TITLE, "Choose separate folders that do not contain one another.")
             return
-
         self.run_button.configure(state="disabled")
         self.progress.configure(value=0, maximum=100)
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
         self.status.set("Starting scan…")
-        self.worker = threading.Thread(
-            target=self._run_scan,
-            args=(site, backup, max(0, min(32, self.threshold.get()))),
-            daemon=True
-        )
+        threshold = max(0, min(32, self.threshold.get()))
+        self.worker = threading.Thread(target=self._run_scan, args=(site, backup, threshold), daemon=True)
         self.worker.start()
 
     def _run_scan(self, site: Path, backup: Path, threshold: int):
-        def site_progress(current, total, name):
-            self.events.put(("progress", "site", current, total, name))
-
-        def backup_progress(current, total, name):
-            self.events.put(("progress", "backup", current, total, name))
-
         try:
             self.events.put(("status", "Indexing website assets…"))
-            site_records, site_failures, site_total = index_folder(site, site_progress)
+            site_records, site_failures, site_total = index_folder(
+                site, lambda current, total, name: self.events.put(("progress", "Website assets", current, total, name)))
             self.events.put(("status", "Indexing iPhone backup (including subfolders)…"))
-            backup_records, backup_failures, backup_total = index_folder(backup, backup_progress)
-
+            backup_records, backup_failures, backup_total = index_folder(
+                backup, lambda current, total, name: self.events.put(("progress", "iPhone backup", current, total, name)))
             if not site_records:
                 raise RuntimeError("No readable images were found in the website assets folder.")
             if not backup_records:
                 raise RuntimeError("No readable images were found in the iPhone backup folder.")
 
-            matches = []
-            for index, record in enumerate(site_records, 1):
-                matches.append(find_match(record, backup_records, threshold))
-                self.events.put(("match_progress", index, len(site_records), record.path.name))
-
-            report = site / "jihanki_image_matches.txt"
-            lines = [
-                "JIHANKI IMAGE RECONCILER",
-                "=" * 72,
-                f"Website assets: {site}",
-                f"iPhone backup:  {backup}",
-                f"Website images indexed: {len(site_records)} / {site_total}",
-                f"Backup images indexed:  {len(backup_records)} / {backup_total}",
-                f"Hash threshold: {threshold}",
-                "",
-                "MATCHES (legacy website filename - original backup filename)",
-                "-" * 72,
-            ]
-
-            matched_count = 0
-            high_count = 0
-            review_count = 0
-            for match in matches:
-                if match.backup:
-                    matched_count += 1
-                    high_count += match.confidence == "HIGH"
-                    review_count += match.confidence == "REVIEW"
-                    old_name = relative_name(match.site, site)
-                    new_name = relative_name(match.backup, backup)
-                    lines.append(f"{old_name} - {new_name}")
-                    lines.append(
-                        f"    [{match.confidence}] pHash distance={match.phash_distance}, "
-                        f"dHash distance={match.dhash_distance}"
-                    )
-
-            lines.extend([
-                "",
-                "UNMATCHED WEBSITE ASSETS",
-                "-" * 72,
-            ])
-            for match in matches:
-                if not match.backup:
-                    lines.append(relative_name(match.site, site))
-
-            lines.extend([
-                "",
-                "UNREADABLE FILES",
-                "-" * 72,
-            ])
-            for path, error in site_failures:
-                lines.append(f"SITE  {relative_name(path, site)} :: {error}")
-            for path, error in backup_failures:
-                lines.append(f"BACKUP {relative_name(path, backup)} :: {error}")
-
-            lines.extend([
-                "",
-                "SUMMARY",
-                "-" * 72,
-                f"Website files scanned: {site_total}",
-                f"Backup files scanned: {backup_total}",
-                f"Readable site images: {len(site_records)}",
-                f"Readable backup images: {len(backup_records)}",
-                f"Matched: {matched_count} (HIGH: {high_count}; REVIEW: {review_count})",
-                f"Unmatched: {sum(1 for m in matches if not m.backup)}",
-                f"Unreadable: {len(site_failures) + len(backup_failures)}",
-                "",
-                "NOTE: Hash matches are candidates. Visually verify REVIEW results before refactoring.",
-            ])
-            report.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            self.events.put(("done", str(report), matched_count, high_count, review_count,
-                             len(matches) - matched_count, site_total, backup_total))
+            self.events.put(("status", "Ranking visual candidates…"))
+            items = build_review_items(site_records, backup_records, threshold)
+            for index, item in enumerate(items, 1):
+                self.events.put(("match_progress", index, len(items), item.site.path.name))
+            self.events.put(("done", site, backup, items, site_failures, backup_failures,
+                             site_total, backup_total, threshold))
         except Exception as exc:
             self.events.put(("error", f"{type(exc).__name__}: {exc}"))
 
@@ -345,22 +576,21 @@ class ReconcilerApp:
                 elif kind == "progress":
                     _, stage, current, total, name = event
                     if total:
-                        self.progress.configure(value=(current / total) * 100)
-                    self.status.set(f"{stage.title()}: {current}/{total} — {name}")
+                        self.progress.configure(value=(current / total) * 45)
+                    self.status.set(f"{stage}: {current}/{total} — {name}")
                 elif kind == "match_progress":
                     _, current, total, name = event
-                    self.progress.configure(value=(current / total) * 100)
+                    self.progress.configure(value=90 + (current / total) * 10)
                     self.status.set(f"Matching: {current}/{total} — {name}")
                 elif kind == "done":
-                    _, report, matched, high, review, unmatched, site_total, backup_total = event
-                    self.status.set(f"Complete. {matched} matches; {unmatched} unmatched.")
-                    self._append_log(f"Report written: {report}")
-                    self._append_log(f"Matches: {matched} (HIGH {high}, REVIEW {review}); unmatched: {unmatched}")
+                    (_, site, backup, items, site_failures, backup_failures,
+                     site_total, backup_total, threshold) = event
                     self.run_button.configure(state="normal")
-                    messagebox.showinfo(
-                        APP_TITLE,
-                        f"Scan complete.\n\nMatches: {matched}\nHigh confidence: {high}\nNeeds review: {review}\nUnmatched: {unmatched}\n\nReport:\n{report}"
-                    )
+                    self.progress.configure(value=100)
+                    self.status.set("Indexing complete. Opening visual review…")
+                    self._append_log(f"Indexed {site_total} website files and {backup_total} backup files.")
+                    self._review_window = ReviewWindow(self.root, site, backup, items,
+                        site_failures, backup_failures, site_total, backup_total, threshold)
                 elif kind == "error":
                     self.status.set("Scan stopped due to an error.")
                     self._append_log(event[1])

@@ -1,20 +1,24 @@
 # JIHANKI Image Reconciler
 
-A local, non-destructive desktop utility for matching website media against an iPhone photo/video backup.
+A local, non-destructive desktop utility for matching website media against an iPhone photo backup.
 
 ## What it does
 
-1. Select a **site assets folder** (legacy filenames, compressed/resized copies).
-2. Select an **iPhone backup folder** (the scanner includes all nested subfolders).
-3. Scan image files recursively and compute perceptual hashes.
-4. Rank likely source matches for each site asset.
-5. Write a plain-text mapping log, for example:
+1. Select a **site assets folder** containing legacy website filenames and compressed/resized copies.
+2. Select an **iPhone backup folder**. The scanner includes all nested subfolders.
+3. Recursively index supported images and compute perceptual hashes.
+4. Rank up to five likely originals for every website image.
+5. Open a **visual review window** with website and backup thumbnails side by side.
+6. Confirm the correct candidate, mark an item unmatched, or leave it pending.
+7. Save a plain-text mapping log for manual code refactoring.
 
-```text
+Example confirmed mapping:
+
+\`\`\`text
 taki_photos (22).png - 8.8.26.15.21.JPEG
-```
+\`\`\`
 
-The app does not rename, move, delete, or edit source files. Ambiguous matches are reported for manual review rather than silently treated as certain.
+The tool does not rename, move, delete, or edit source media. All processing is local; no files are uploaded.
 
 ## Requirements
 
@@ -25,36 +29,40 @@ The app does not rename, move, delete, or edit source files. Ambiguous matches a
 
 Install dependencies:
 
-```powershell
+\`\`\`powershell
 py -m pip install -r requirements.txt
-```
+\`\`\`
 
 Run:
 
-```powershell
+\`\`\`powershell
 py main.py
-```
+\`\`\`
+
+## Visual review
+
+The review window groups the most ambiguous suggestions first. Select a website asset on the left, then select a ranked iPhone-backup candidate in the middle. The two thumbnails appear side by side on the right.
+
+- **Confirm selected candidate**: approve the currently selected pair.
+- **Mark website image unmatched**: record that no source match was found.
+- **Reset decision**: return the item to pending review.
+- **Next pending**: move to the next item that still needs a decision.
+- **Save mapping log**: write the current review decisions.
+
+Only manually confirmed pairs appear in the **CONFIRMED MAPPINGS** section as simple legacy-to-original filename lines. Pending suggestions are clearly separated and must not be treated as approved mappings.
 
 ## Matching
 
-The first version uses perceptual hash (pHash) plus difference hash (dHash), with normalized image dimensions before hashing. This is suitable for common resizing, recompression, and format changes. A low hash distance is a candidate signal, not a guarantee of identity. The report includes the distance and confidence band so results can be reviewed.
+The first version uses perceptual hash (pHash) and difference hash (dHash). These methods work well for common resizing, recompression, and format changes. Similar-looking photos can still produce close hashes, so candidate ranking is a retrieval aid rather than proof of identity.
 
-- **High**: strong visual match candidate.
-- **Review**: plausible candidate that should be checked.
-- **No match**: no candidate within the configured threshold.
-
-The application can be run repeatedly; each run writes a new report in the selected site folder unless a custom report path is chosen.
+Up to five candidates are shown. The app flags close alternatives and cases where multiple website files point to the same best original as **AMBIGUOUS**. Such cases appear first in the review list. Hash distances are displayed for context.
 
 ## Supported formats
 
 Images: JPEG, PNG, WebP, TIFF, BMP, GIF (first frame), HEIC/HEIF when Pillow's optional HEIF plugin is installed.
 
-Videos are not scanned in this first version. Video-frame matching can be added separately.
+Videos are not scanned in this version.
 
-## Safety and privacy
+## Output
 
-All processing is local. The tool does not upload media or call external services. It reads files and writes only the mapping report. It does not modify source media.
-
-## Output format
-
-The plain text report intentionally uses the simple legacy-to-canonical format requested for manual refactoring. It also records unmatched items and a short scan summary in a separate report section.
+The report is saved as **jihanki_image_matches.txt** in the selected website-assets folder. For duplicate filenames, the report uses relative paths to disambiguate them. Source media is never modified.
