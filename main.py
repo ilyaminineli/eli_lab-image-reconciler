@@ -148,6 +148,47 @@ def build_review_items(site_records: list[ImageRecord], backup_records: list[Ima
     return items
 
 
+def batch_replacement_entries(items: list[ReviewItem]):
+    """Return un-replaced, supported in-range or manually confirmed image matches.
+
+    Pending rows use the currently selected candidate when it is in range,
+    otherwise their best-ranked in-range candidate. Confirmed rows always use
+    the explicitly confirmed candidate.
+    """
+    entries = []
+    for item in items:
+        if item.replacement_backup or item.decision == "unmatched":
+            continue
+        if item.site.path.suffix.lower() not in TARGET_FORMATS:
+            continue
+        if not item.site.path.is_file():
+            continue
+
+        candidate_index = None
+        category = item.suggestion
+        if item.decision == "confirmed":
+            candidate_index = item.decision_candidate_index
+            category = "CONFIRMED"
+        elif item.candidates:
+            if (0 <= item.selected_index < len(item.candidates)
+                    and item.candidates[item.selected_index].in_range):
+                candidate_index = item.selected_index
+            else:
+                candidate_index = next(
+                    (index for index, candidate in enumerate(item.candidates)
+                     if candidate.in_range),
+                    None
+                )
+        if candidate_index is None or not (0 <= candidate_index < len(item.candidates)):
+            continue
+        if not item.candidates[candidate_index].record.path.is_file():
+            continue
+        entries.append((item, candidate_index, category))
+
+    entries.sort(key=lambda row: str(row[0].site.path).casefold())
+    return entries
+
+
 def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
                  site_failures, backup_failures, site_total: int,
                  backup_total: int, threshold: int) -> Path:
@@ -170,28 +211,28 @@ def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
     ]
     for item in confirmed:
         candidate = item.candidates[item.decision_candidate_index]
-        lines.append(f"{site_labels[item.site.path]} - {backup_labels[candidate.record.path]}")
+        lines.append(f"{item.site.path.name} - {candidate.record.path.name}")
 
     lines.extend(["", "PENDING REVIEW (suggestions only; not confirmed)", "-" * 72])
     for item in pending:
         if item.candidates:
             candidate = item.candidates[item.selected_index]
-            backup_name = backup_labels[candidate.record.path]
-            lines.append(f"{site_labels[item.site.path]} - {backup_name} "
+            backup_name = candidate.record.path.name
+            lines.append(f"{item.site.path.name} - {backup_name} "
                          f"[{item.suggestion}; pHash={candidate.phash_distance}; "
                          f"dHash={candidate.dhash_distance}]")
         else:
             lines.append(f"{site_labels[item.site.path]} - [NO CANDIDATES]")
 
     lines.extend(["", "MARKED UNMATCHED", "-" * 72])
-    lines.extend(site_labels[item.site.path] for item in unmatched)
+    lines.extend(item.site.path.name for item in unmatched)
     lines.extend(["", "NO IN-RANGE CANDIDATE", "-" * 72])
-    lines.extend(site_labels[item.site.path] for item in no_candidate)
+    lines.extend(item.site.path.name for item in no_candidate)
     lines.extend(["", "UNREADABLE FILES", "-" * 72])
     for path, error in site_failures:
-        lines.append(f"SITE  {relative_name(path, site_root)} :: {error}")
+        lines.append(f"SITE  {path.name} :: {error}")
     for path, error in backup_failures:
-        lines.append(f"BACKUP {relative_name(path, backup_root)} :: {error}")
+        lines.append(f"BACKUP {path.name} :: {error}")
 
     lines.extend([
         "", "SUMMARY", "-" * 72,
@@ -210,15 +251,85 @@ def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
     lines.extend(["", "WEBSITE CONTENT REPLACEMENTS", "-" * 72])
     for item in replaced:
         candidate = item.candidates[item.decision_candidate_index]
-        lines.append(
-            f"{site_labels[item.site.path]} <= {backup_labels[candidate.record.path]}"
-        )
-        lines.append(f"    Previous website file backup: {relative_name(item.replacement_backup, site_root)}")
+        lines.append(f"{item.site.path.name} <= {candidate.record.path.name}")
+        lines.append(f"    Previous website file backup: {item.replacement_backup.name}")
+
+    site_name_counts = Counter(item.site.path.name for item in items)
+    backup_name_counts = Counter(
+        candidate.record.path.name
+        for item in items for candidate in item.candidates
+    )
+    duplicate_site_names = sorted(name for name, count in site_name_counts.items() if count > 1)
+    duplicate_backup_names = sorted(name for name, count in backup_name_counts.items() if count > 1)
+    lines.extend(["", "DUPLICATE BASENAMES (see JSON manifest for exact relative paths)", "-" * 72])
+    lines.append("Website assets: " + (", ".join(duplicate_site_names) if duplicate_site_names else "None"))
+    lines.append("Backup candidates: " + (", ".join(duplicate_backup_names) if duplicate_backup_names else "None"))
 
     lines.extend(["", "REVIEW SESSION", "-" * 72,
                   f"Resume file: {SESSION_FILENAME}",
                   "Review decisions are auto-saved as you work."])
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    manifest = {
+        "version": 1,
+        "website_assets_root": str(site_root),
+        "iphone_backup_root": str(backup_root),
+        "confirmed_mappings": [
+            {
+                "website_filename": item.site.path.name,
+                "website_relative_path": relative_name(item.site.path, site_root),
+                "original_filename": item.candidates[item.decision_candidate_index].record.path.name,
+                "original_relative_path": relative_name(
+                    item.candidates[item.decision_candidate_index].record.path, backup_root
+                ),
+                "match_category": item.suggestion,
+                "phash_distance": item.candidates[item.decision_candidate_index].phash_distance,
+                "dhash_distance": item.candidates[item.decision_candidate_index].dhash_distance,
+                "replacement_backup_relative_path": (
+                    relative_name(item.replacement_backup, site_root)
+                    if item.replacement_backup else None
+                ),
+            }
+            for item in confirmed
+        ],
+        "pending_suggestions": [
+            {
+                "website_filename": item.site.path.name,
+                "website_relative_path": relative_name(item.site.path, site_root),
+                "original_filename": (
+                    item.candidates[item.selected_index].record.path.name
+                    if item.candidates else None
+                ),
+                "original_relative_path": (
+                    relative_name(item.candidates[item.selected_index].record.path, backup_root)
+                    if item.candidates else None
+                ),
+                "match_category": item.suggestion,
+            }
+            for item in pending
+        ],
+        "marked_unmatched": [
+            {
+                "website_filename": item.site.path.name,
+                "website_relative_path": relative_name(item.site.path, site_root),
+            }
+            for item in unmatched
+        ],
+    }
+    manifest_path = site_root / "jihanki_image_matches.json"
+    manifest_temp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", newline="\n", dir=site_root,
+            prefix=".jihanki-manifest-", suffix=".tmp", delete=False
+        ) as stream:
+            manifest_temp = Path(stream.name)
+            json.dump(manifest, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        os.replace(manifest_temp, manifest_path)
+    finally:
+        if manifest_temp and manifest_temp.exists():
+            manifest_temp.unlink(missing_ok=True)
     return report
 
 
@@ -605,6 +716,10 @@ class ReviewWindow:
             command=self._replace_confirmed, state="disabled"
         )
         self.copy_button.pack(side="left", padx=(12, 6))
+        self.batch_button = ttk.Button(
+            controls, text="Batch replace…", command=self._open_batch_replacement
+        )
+        self.batch_button.pack(side="left", padx=(6, 0))
         ttk.Button(controls, text="Save mapping log", command=self._save).pack(side="right")
         self.status_var = tk.StringVar(
             value=f"Session auto-saves to {self.session_file.name}. Confirm a match before replacing website content."
@@ -618,6 +733,8 @@ class ReviewWindow:
                                   values=(self._item_status(item), len(item.candidates)))
 
     def _item_status(self, item):
+        if item.replacement_backup:
+            return "REPLACED"
         return "CONFIRMED" if item.decision == "confirmed" else (
             "UNMATCHED" if item.decision == "unmatched" else item.suggestion)
 
@@ -628,12 +745,14 @@ class ReviewWindow:
 
     def _refresh_summary(self):
         confirmed = sum(item.decision == "confirmed" for item in self.items)
+        replaced = sum(item.replacement_backup is not None for item in self.items)
         unmatched = sum(item.decision == "unmatched" for item in self.items)
         pending = len(self.items) - confirmed - unmatched
         ambiguous = sum(item.suggestion == "AMBIGUOUS" and item.decision == "pending"
                         for item in self.items)
         self.summary_var.set(f"{len(self.items)} website images · {ambiguous} ambiguous · "
-                             f"{confirmed} confirmed · {unmatched} unmatched · {pending} pending")
+                             f"{confirmed} confirmed · {replaced} replaced · "
+                             f"{unmatched} unmatched · {pending} pending")
 
     def _on_site_selected(self, _event=None):
         selection = self.site_tree.selection()
@@ -687,6 +806,7 @@ class ReviewWindow:
             item = self.items[self.active_item_index]
             enabled = (
                 item.decision == "confirmed"
+                and item.replacement_backup is None
                 and item.decision_candidate_index is not None
                 and item.selected_index == item.decision_candidate_index
                 and item.site.path.is_file()
@@ -708,6 +828,17 @@ class ReviewWindow:
             self.dirty = True
             self.status_var.set(f"Session autosave failed: {exc}")
             return False
+
+    def _open_batch_replacement(self):
+        entries = batch_replacement_entries(self.items)
+        if not entries:
+            messagebox.showinfo(
+                APP_TITLE,
+                "There are no unreplaced, supported matches available for batch replacement.",
+                parent=self.window
+            )
+            return
+        self._batch_window = BatchReplacementWindow(self, entries)
 
     def _replace_confirmed(self):
         if self.active_item_index is None:
@@ -851,6 +982,265 @@ class ReviewWindow:
             return
         if answer and not self._save():
             return
+        self.window.destroy()
+
+
+
+
+class BatchReplacementWindow:
+    """Preflight checklist and guarded bulk replacement runner."""
+
+    def __init__(self, review: ReviewWindow, entries):
+        self.review = review
+        self.entries = entries
+        self.entry_by_id = {str(index): entry for index, entry in enumerate(entries)}
+        self.events: queue.Queue = queue.Queue()
+        self.running = False
+        self.window = tk.Toplevel(review.window)
+        self.window.title("JIHANKI Image Reconciler — Batch Replacement")
+        self.window.geometry("1050x680")
+        self.window.minsize(820, 520)
+        self.window.transient(review.window)
+        self.window.protocol("WM_DELETE_WINDOW", self._close)
+
+        outer = ttk.Frame(self.window, padding=14)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="Batch replacement checklist",
+                  font=("Segoe UI", 16, "bold")).pack(anchor="w")
+        source_counts = Counter(entry[1] and entry[0].candidates[entry[1]].record.path for entry in entries)
+        reused_sources = sum(1 for count in source_counts.values() if count > 1)
+        ttk.Label(
+            outer,
+            text=(
+                f"{len(entries)} eligible matches are preselected. This includes every in-range "
+                "HIGH, AMBIGUOUS and REVIEW suggestion plus manually confirmed matches. "
+                f"{reused_sources} original(s) are selected for more than one website asset."
+            ),
+            wraplength=1000,
+            foreground="#555555"
+        ).pack(anchor="w", pady=(4, 10))
+
+        list_frame = ttk.Frame(outer)
+        list_frame.pack(fill="both", expand=True)
+        columns = ("website", "original", "category", "distances")
+        self.tree = ttk.Treeview(list_frame, columns=columns, show="headings", selectmode="extended")
+        self.tree.heading("website", text="Website filename")
+        self.tree.heading("original", text="iPhone original filename")
+        self.tree.heading("category", text="Match")
+        self.tree.heading("distances", text="pHash / dHash")
+        self.tree.column("website", width=250, minwidth=150)
+        self.tree.column("original", width=330, minwidth=180)
+        self.tree.column("category", width=110, anchor="center")
+        self.tree.column("distances", width=120, anchor="center")
+        y_scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
+        x_scroll = ttk.Scrollbar(list_frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        y_scroll.grid(row=0, column=1, sticky="ns")
+        x_scroll.grid(row=1, column=0, sticky="ew")
+        list_frame.rowconfigure(0, weight=1)
+        list_frame.columnconfigure(0, weight=1)
+
+        for iid, (item, candidate_index, category) in self.entry_by_id.items():
+            candidate = item.candidates[candidate_index]
+            self.tree.insert(
+                "", "end", iid=iid,
+                values=(
+                    item.site.path.name,
+                    candidate.record.path.name,
+                    category,
+                    f"{candidate.phash_distance} / {candidate.dhash_distance}",
+                )
+            )
+        self.tree.selection_set(tuple(self.entry_by_id.keys()))
+
+        selection_controls = ttk.Frame(outer)
+        selection_controls.pack(fill="x", pady=(10, 4))
+        ttk.Button(selection_controls, text="Select all", command=self._select_all).pack(side="left")
+        ttk.Button(selection_controls, text="Deselect all", command=self._deselect_all).pack(side="left", padx=6)
+        self.progress = ttk.Progressbar(selection_controls, mode="determinate")
+        self.progress.pack(side="left", fill="x", expand=True, padx=(16, 8))
+        self.progress_label = tk.StringVar(value="Review the checklist, deselect anything you want to leave untouched.")
+        ttk.Label(outer, textvariable=self.progress_label, wraplength=1000).pack(anchor="w", pady=(4, 8))
+
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x")
+        self.replace_button = ttk.Button(actions, text="Replace selected website images", command=self._start)
+        self.replace_button.pack(side="left")
+        self.close_button = ttk.Button(actions, text="Close", command=self._close)
+        self.close_button.pack(side="right")
+        self.window.grab_set()
+        self.window.after(100, self._poll)
+
+    def _select_all(self):
+        self.tree.selection_set(tuple(self.entry_by_id.keys()))
+
+    def _deselect_all(self):
+        self.tree.selection_remove(self.tree.selection())
+
+    def _start(self):
+        selected_ids = self.tree.selection()
+        if not selected_ids:
+            messagebox.showwarning(APP_TITLE, "Select at least one row to replace.", parent=self.window)
+            return
+        selected_entries = [self.entry_by_id[iid] for iid in selected_ids]
+        replace_preview = "\n".join(
+            f"{item.site.path.name}  <=  {item.candidates[candidate_index].record.path.name}"
+            for item, candidate_index, _category in selected_entries[:10]
+        )
+        if len(selected_entries) > 10:
+            replace_preview += f"\n… and {len(selected_entries) - 10} more"
+        answer = messagebox.askyesno(
+            APP_TITLE,
+            f"You are about to replace {len(selected_entries)} website image(s).\\n\\n"
+            "Each existing website file will first be copied to "
+            f"{REPLACEMENT_BACKUP_DIR}/. Filenames and extensions will remain unchanged.\\n"
+            "The iPhone backup will never be modified.\\n\\n"
+            f"Checklist preview:\\n{replace_preview}\\n\\nContinue?",
+            parent=self.window
+        )
+        if not answer:
+            return
+
+        # The bulk confirmation explicitly approves the chosen in-range suggestions.
+        for item, candidate_index, _category in selected_entries:
+            item.decision = "confirmed"
+            item.decision_candidate_index = candidate_index
+            item.selected_index = candidate_index
+        if not self.review._autosave_session():
+            messagebox.showerror(
+                APP_TITLE,
+                "Could not save the review session before replacement. No website files were changed.",
+                parent=self.window
+            )
+            return
+
+        self.running = True
+        self.replace_button.configure(state="disabled")
+        self.close_button.configure(state="disabled")
+        self.tree.configure(selectmode="none")
+        self.progress.configure(maximum=len(selected_entries), value=0)
+        self.progress_label.set(f"Replacing 0 / {len(selected_entries)}…")
+        self.worker = threading.Thread(
+            target=self._run_batch, args=(selected_entries,), daemon=True
+        )
+        self.worker.start()
+
+    def _run_batch(self, selected_entries):
+        successes = []
+        failures = []
+        for index, (item, candidate_index, _category) in enumerate(selected_entries, 1):
+            candidate = item.candidates[candidate_index]
+            try:
+                if item.replacement_backup is not None:
+                    raise RuntimeError("This website file has already been replaced.")
+                saved_original = replace_site_image(
+                    item.site.path, candidate.record.path,
+                    self.review.site_root, self.review.backup_root
+                )
+                item.replacement_backup = saved_original
+                successes.append((item.site.path.name, candidate.record.path.name))
+                save_review_session(
+                    self.review.site_root, self.review.backup_root, self.review.items,
+                    self.review.site_failures, self.review.backup_failures,
+                    self.review.site_total, self.review.backup_total, self.review.threshold
+                )
+            except Exception as exc:
+                failures.append((item.site.path.name, f"{type(exc).__name__}: {exc}"))
+            self.events.put(("progress", index, len(selected_entries), item.site.path.name))
+
+        report = None
+        session_error = None
+        try:
+            report = write_report(
+                self.review.site_root, self.review.backup_root, self.review.items,
+                self.review.site_failures, self.review.backup_failures,
+                self.review.site_total, self.review.backup_total, self.review.threshold
+            )
+            save_review_session(
+                self.review.site_root, self.review.backup_root, self.review.items,
+                self.review.site_failures, self.review.backup_failures,
+                self.review.site_total, self.review.backup_total, self.review.threshold
+            )
+        except Exception as exc:
+            session_error = f"{type(exc).__name__}: {exc}"
+
+        error_report = None
+        if failures or session_error:
+            error_report = self.review.site_root / "jihanki_batch_replacement_errors.txt"
+            error_lines = ["JIHANKI BATCH REPLACEMENT ERRORS", "=" * 48]
+            error_lines.extend(f"{name}: {error}" for name, error in failures)
+            if session_error:
+                error_lines.append(f"REPORT / SESSION SAVE: {session_error}")
+            try:
+                error_report.write_text("\n".join(error_lines) + "\n", encoding="utf-8")
+            except OSError:
+                error_report = None
+
+        self.events.put(("done", successes, failures, report, error_report, session_error))
+
+    def _poll(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if event[0] == "progress":
+                    _, current, total, filename = event
+                    self.progress.configure(value=current)
+                    self.progress_label.set(f"Processed {current} / {total}: {filename}")
+                elif event[0] == "done":
+                    _, successes, failures, report, error_report, session_error = event
+                    self.running = False
+                    self.replace_button.configure(state="disabled")
+                    self.close_button.configure(state="normal")
+                    self.progress_label.set(
+                        f"Finished: {len(successes)} replaced, {len(failures)} failed."
+                    )
+                    self.review._refresh_summary()
+                    for index in range(len(self.review.items)):
+                        self.review._refresh_item_row(index)
+                    self.review._update_copy_button()
+                    self.review.status_var.set(
+                        f"Batch replacement finished: {len(successes)} replaced, {len(failures)} failed."
+                    )
+                    if report:
+                        self.review._append_log(f"Updated mapping report: {report}")
+                    if failures or session_error:
+                        detail = "\n".join(f"{name}: {error}" for name, error in failures[:8])
+                        if session_error:
+                            detail += f"\n{session_error}"
+                        if error_report:
+                            detail += f"\n\nFull errors: {error_report}"
+                        messagebox.showwarning(
+                            APP_TITLE,
+                            f"Batch finished with {len(failures)} failure(s). "
+                            f"{len(successes)} replacement(s) completed.\n\n{detail}",
+                            parent=self.window
+                        )
+                    else:
+                        messagebox.showinfo(
+                            APP_TITLE,
+                            f"Batch replacement completed successfully.\\n\\n"
+                            f"Replaced: {len(successes)}\\n"
+                            f"Updated report: {report}",
+                            parent=self.window
+                        )
+        except queue.Empty:
+            pass
+        if self.window.winfo_exists():
+            self.window.after(100, self._poll)
+
+    def _close(self):
+        if self.running:
+            messagebox.showinfo(
+                APP_TITLE,
+                "Please let the current replacement batch finish before closing this window.",
+                parent=self.window
+            )
+            return
+        try:
+            self.window.grab_release()
+        except tk.TclError:
+            pass
         self.window.destroy()
 
 
