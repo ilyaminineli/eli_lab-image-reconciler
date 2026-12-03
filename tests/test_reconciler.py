@@ -1,17 +1,22 @@
 from pathlib import Path
+import json
 import tempfile
 import unittest
 
 from PIL import Image, ImageDraw
 
 from main import (
+    Candidate,
     ImageRecord,
+    ReviewItem,
+    batch_replacement_entries,
     build_review_items,
     load_review_session,
     make_hashes,
     rank_candidates,
     replace_site_image,
     save_review_session,
+    write_report,
 )
 
 
@@ -102,6 +107,75 @@ class ReconcilerTests(unittest.TestCase):
                 self.assertGreater(red, 200)
                 self.assertLess(green, 80)
                 self.assertLess(blue, 80)
+
+    def test_batch_entries_include_all_in_range_categories_and_manual_confirmations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            site_root, backup_root = root / "site", root / "backup"
+            site_root.mkdir()
+            backup_root.mkdir()
+
+            def make_item(name, category, in_range=True, decision="pending",
+                          replaced=False, extension=".jpg"):
+                site_path = site_root / f"{name}{extension}"
+                source_path = backup_root / f"{name}-source.jpg"
+                Image.new("RGB", (40, 40), "blue").save(site_path, format="JPEG" if extension == ".jpg" else "GIF")
+                Image.new("RGB", (40, 40), "red").save(source_path, format="JPEG")
+                candidate = Candidate(ImageRecord(source_path, None, None), 0, 1, 1, in_range)
+                item = ReviewItem(ImageRecord(site_path, None, None), [candidate], category)
+                item.decision = decision
+                if decision == "confirmed":
+                    item.decision_candidate_index = 0
+                if decision == "unmatched":
+                    item.decision_candidate_index = None
+                if replaced:
+                    item.replacement_backup = site_root / ".jihanki-reconciler-backups" / site_path.name
+                return item
+
+            items = [
+                make_item("high", "HIGH"),
+                make_item("ambiguous", "AMBIGUOUS"),
+                make_item("review", "REVIEW"),
+                make_item("manual", "HIGH", in_range=False, decision="confirmed"),
+                make_item("unmatched", "AMBIGUOUS", decision="unmatched"),
+                make_item("done", "HIGH", replaced=True),
+                make_item("outside", "NO MATCH", in_range=False),
+                make_item("gif-target", "HIGH", extension=".gif"),
+            ]
+            entries = batch_replacement_entries(items)
+            selected_names = {item.site.path.stem for item, _candidate, _category in entries}
+            self.assertEqual(selected_names, {"high", "ambiguous", "review", "manual"})
+
+    def test_mapping_log_uses_basenames_and_json_keeps_relative_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            site_root = root / "site"
+            backup_root = root / "backup"
+            site_folder = site_root / "old-folder"
+            backup_folder = backup_root / "iphone-folder"
+            site_folder.mkdir(parents=True)
+            backup_folder.mkdir(parents=True)
+
+            site_path = site_folder / "legacy-image.jpg"
+            backup_path = backup_folder / "11.8.26.14.44.JPEG"
+            Image.new("RGB", (80, 60), "blue").save(site_path)
+            Image.new("RGB", (80, 60), "blue").save(backup_path)
+
+            site_record = ImageRecord(site_path, *make_hashes(site_path))
+            backup_record = ImageRecord(backup_path, *make_hashes(backup_path))
+            item = build_review_items([site_record], [backup_record], 12)[0]
+            item.decision = "confirmed"
+            item.decision_candidate_index = 0
+
+            report = write_report(site_root, backup_root, [item], [], [], 1, 1, 12)
+            report_text = report.read_text(encoding="utf-8")
+            self.assertIn("legacy-image.jpg - 11.8.26.14.44.JPEG", report_text)
+            self.assertNotIn("old-folder/legacy-image.jpg - iphone-folder/", report_text)
+
+            manifest = json.loads((site_root / "jihanki_image_matches.json").read_text(encoding="utf-8"))
+            mapping = manifest["confirmed_mappings"][0]
+            self.assertEqual(mapping["website_relative_path"], "old-folder/legacy-image.jpg")
+            self.assertEqual(mapping["original_relative_path"], "iphone-folder/11.8.26.14.44.JPEG")
 
 
 if __name__ == "__main__":

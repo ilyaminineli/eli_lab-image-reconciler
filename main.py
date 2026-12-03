@@ -1007,7 +1007,7 @@ class BatchReplacementWindow:
         outer.pack(fill="both", expand=True)
         ttk.Label(outer, text="Batch replacement checklist",
                   font=("Segoe UI", 16, "bold")).pack(anchor="w")
-        source_counts = Counter(entry[1] and entry[0].candidates[entry[1]].record.path for entry in entries)
+        source_counts = Counter(entry[0].candidates[entry[1]].record.path for entry in entries)
         reused_sources = sum(1 for count in source_counts.values() if count > 1)
         ttk.Label(
             outer,
@@ -1226,8 +1226,11 @@ class BatchReplacementWindow:
                         )
         except queue.Empty:
             pass
-        if self.window.winfo_exists():
-            self.window.after(100, self._poll)
+        try:
+            if self.window.winfo_exists():
+                self.window.after(100, self._poll)
+        except tk.TclError:
+            pass
 
     def _close(self):
         if self.running:
