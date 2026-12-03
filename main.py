@@ -740,7 +740,7 @@ class ReviewWindow:
         ttk.Button(controls, text="Reset decision", command=self._reset_decision).pack(side="left")
         ttk.Button(controls, text="Next pending", command=self._next_pending).pack(side="left", padx=(18, 6))
         self.copy_button = ttk.Button(
-            controls, text="Replace website file with confirmed original",
+            controls, text="Replace & rename confirmed match",
             command=self._replace_confirmed, state="disabled"
         )
         self.copy_button.pack(side="left", padx=(12, 6))
@@ -773,7 +773,7 @@ class ReviewWindow:
 
     def _refresh_summary(self):
         confirmed = sum(item.decision == "confirmed" for item in self.items)
-        replaced = sum(item.replacement_backup is not None for item in self.items)
+        replaced = sum(item.replacement_new_path is not None for item in self.items)
         unmatched = sum(item.decision == "unmatched" for item in self.items)
         pending = len(self.items) - confirmed - unmatched
         ambiguous = sum(item.suggestion == "AMBIGUOUS" and item.decision == "pending"
@@ -794,7 +794,10 @@ class ReviewWindow:
             self.candidate_tree.insert("", "end", iid=str(index), text=self.backup_labels[candidate.record.path],
                 values=(candidate.phash_distance, candidate.dhash_distance,
                         "IN RANGE" if candidate.in_range else "OUTSIDE"))
-        self.site_preview.show_image(item.site.path)
+        self.site_preview.show_image(
+            item.replacement_new_path if item.replacement_new_path and item.replacement_new_path.is_file()
+            else item.site.path
+        )
         self.backup_preview.show_image(None)
         if item.candidates:
             selected_index = item.decision_candidate_index if item.decision == "confirmed" else item.selected_index
@@ -835,11 +838,15 @@ class ReviewWindow:
             enabled = (
                 item.decision == "confirmed"
                 and item.replacement_backup is None
+                and item.replacement_new_path is None
                 and item.decision_candidate_index is not None
                 and item.selected_index == item.decision_candidate_index
                 and item.site.path.is_file()
                 and item.candidates[item.decision_candidate_index].record.path.is_file()
                 and item.site.path.suffix.lower() in TARGET_FORMATS
+                and not canonical_site_path(
+                    item.site.path, item.candidates[item.decision_candidate_index].record.path
+                ).exists()
             )
         self.copy_button.configure(state="normal" if enabled else "disabled")
 
@@ -858,15 +865,14 @@ class ReviewWindow:
             return False
 
     def _open_batch_replacement(self):
-        entries = batch_replacement_entries(self.items)
+        entries, conflicts = batch_replacement_plan(self.items)
         if not entries:
-            messagebox.showinfo(
-                APP_TITLE,
-                "There are no unreplaced, supported matches available for batch replacement.",
-                parent=self.window
-            )
+            message = "There are no unreplaced, supported matches available for batch migration."
+            if conflicts:
+                message += f"\n\n{len(conflicts)} possible migrations have filename conflicts."
+            messagebox.showinfo(APP_TITLE, message, parent=self.window)
             return
-        self._batch_window = BatchReplacementWindow(self, entries)
+        self._batch_window = BatchReplacementWindow(self, entries, conflicts)
 
     def _replace_confirmed(self):
         if self.active_item_index is None:
@@ -882,34 +888,39 @@ class ReviewWindow:
             return
         source = item.candidates[candidate_index].record.path
         target = item.site.path
+        new_target = canonical_site_path(target, source)
         backup_folder = self.site_root / REPLACEMENT_BACKUP_DIR
         answer = messagebox.askyesno(
             APP_TITLE,
-            "Replace the image content of this website file with the selected iPhone original?\n\n"
-            f"WEBSITE FILE (keeps this filename):\n{target}\n\n"
-            f"IPHONE ORIGINAL:\n{source}\n\n"
-            f"The current website file will first be backed up under:\n{backup_folder}\n\n"
-            "This changes the website asset on disk. Continue?",
+            "Migrate this website asset to the original iPhone filename?\n\n"
+            f"OLD WEBSITE FILE:\n{target}\n\n"
+            f"NEW WEBSITE FILE:\n{new_target}\n\n"
+            f"IMAGE SOURCE:\n{source}\n\n"
+            f"The old website file will be archived under:\n{backup_folder}\n\n"
+            "The website filename changes; code references will need a separate refactor. Continue?",
             parent=self.window
         )
         if not answer:
             return
         try:
-            saved_original = replace_site_image(target, source, self.site_root, self.backup_root)
+            new_path, saved_original = migrate_site_image(target, source, self.site_root, self.backup_root)
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"Could not replace website image:\n{exc}", parent=self.window)
+            messagebox.showerror(APP_TITLE, f"Could not migrate website image:\n{exc}", parent=self.window)
             return
         item.replacement_backup = saved_original
+        item.replacement_new_path = new_path
         self.dirty = True
         self._autosave_session()
-        self.status_var.set(
-            f"Replaced {target.name}; previous content backed up to "
-            f"{relative_name(saved_original, self.site_root)}"
-        )
+        self.status_var.set(f"Migrated {target.name} → {new_path.name}; old file archived.")
+        self._refresh_item_row(self.active_item_index)
+        self._refresh_summary()
+        self._update_copy_button()
+        self._autosave_session()
         messagebox.showinfo(
             APP_TITLE,
-            f"Website image content replaced. The filename and extension were preserved.\n\n"
-            f"Previous file backup:\n{saved_original}",
+            f"Website asset migrated successfully.\n\nNew file:\n{new_path}\n\n"
+            f"Archived old file:\n{saved_original}\n\n"
+            "Code references have not yet been changed.",
             parent=self.window
         )
 
@@ -1016,11 +1027,12 @@ class ReviewWindow:
 
 
 class BatchReplacementWindow:
-    """Preflight checklist and guarded bulk replacement runner."""
+    """Preflight checklist and guarded bulk filename/content migration."""
 
-    def __init__(self, review: ReviewWindow, entries):
+    def __init__(self, review: ReviewWindow, entries, conflicts=None):
         self.review = review
         self.entries = entries
+        self.conflicts = conflicts or []
         self.entry_by_id = {str(index): entry for index, entry in enumerate(entries)}
         self.events: queue.Queue = queue.Queue()
         self.running = False
@@ -1040,8 +1052,9 @@ class BatchReplacementWindow:
         ttk.Label(
             outer,
             text=(
-                f"{len(entries)} eligible matches are preselected. This includes every in-range "
+                f"{len(entries)} eligible migrations are preselected. This includes every in-range "
                 "HIGH, AMBIGUOUS and REVIEW suggestion plus manually confirmed matches. "
+                f"{len(self.conflicts)} entries are excluded due to filename conflicts. "
                 f"{reused_sources} original(s) are selected for more than one website asset."
             ),
             wraplength=1000,
@@ -1050,16 +1063,18 @@ class BatchReplacementWindow:
 
         list_frame = ttk.Frame(outer)
         list_frame.pack(fill="both", expand=True)
-        columns = ("website", "original", "category", "distances")
+        columns = ("legacy", "new_name", "original", "category", "distances")
         self.tree = ttk.Treeview(list_frame, columns=columns, show="headings", selectmode="extended")
-        self.tree.heading("website", text="Website filename")
-        self.tree.heading("original", text="iPhone original filename")
+        self.tree.heading("legacy", text="Old website filename")
+        self.tree.heading("new_name", text="New website filename")
+        self.tree.heading("original", text="iPhone original")
         self.tree.heading("category", text="Match")
         self.tree.heading("distances", text="pHash / dHash")
-        self.tree.column("website", width=250, minwidth=150)
-        self.tree.column("original", width=330, minwidth=180)
-        self.tree.column("category", width=110, anchor="center")
-        self.tree.column("distances", width=120, anchor="center")
+        self.tree.column("legacy", width=210, minwidth=150)
+        self.tree.column("new_name", width=220, minwidth=160)
+        self.tree.column("original", width=260, minwidth=180)
+        self.tree.column("category", width=105, anchor="center")
+        self.tree.column("distances", width=110, anchor="center")
         y_scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
         x_scroll = ttk.Scrollbar(list_frame, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
@@ -1075,6 +1090,7 @@ class BatchReplacementWindow:
                 "", "end", iid=iid,
                 values=(
                     item.site.path.name,
+                    canonical_site_path(item.site.path, candidate.record.path).name,
                     candidate.record.path.name,
                     category,
                     f"{candidate.phash_distance} / {candidate.dhash_distance}",
@@ -1088,7 +1104,10 @@ class BatchReplacementWindow:
         ttk.Button(selection_controls, text="Deselect all", command=self._deselect_all).pack(side="left", padx=6)
         self.progress = ttk.Progressbar(selection_controls, mode="determinate")
         self.progress.pack(side="left", fill="x", expand=True, padx=(16, 8))
-        self.progress_label = tk.StringVar(value="Review the checklist, deselect anything you want to leave untouched.")
+        self.progress_label = tk.StringVar(
+            value="Review old → new filenames. Deselect anything you want to leave untouched. "
+                  "Code references are not changed by this operation."
+        )
         ttk.Label(outer, textvariable=self.progress_label, wraplength=1000).pack(anchor="w", pady=(4, 8))
 
         actions = ttk.Frame(outer)
@@ -1113,17 +1132,19 @@ class BatchReplacementWindow:
             return
         selected_entries = [self.entry_by_id[iid] for iid in selected_ids]
         replace_preview = "\n".join(
-            f"{item.site.path.name}  <=  {item.candidates[candidate_index].record.path.name}"
+            f"{item.site.path.name}  →  "
+            f"{canonical_site_path(item.site.path, item.candidates[candidate_index].record.path).name}"
             for item, candidate_index, _category in selected_entries[:10]
         )
         if len(selected_entries) > 10:
             replace_preview += f"\n… and {len(selected_entries) - 10} more"
         answer = messagebox.askyesno(
             APP_TITLE,
-            f"You are about to replace {len(selected_entries)} website image(s).\n\n"
-            "Each existing website file will first be copied to "
-            f"{REPLACEMENT_BACKUP_DIR}/. Filenames and extensions will remain unchanged.\n"
-            "The iPhone backup will never be modified.\n\n"
+            f"You are about to rename and replace {len(selected_entries)} website asset(s).\n\n"
+            "New filenames use the selected iPhone original's basename and the existing "
+            "website asset's extension (for example, original.JPEG → original.png).\n"
+            f"Old website files are archived under {REPLACEMENT_BACKUP_DIR}/.\n"
+            "Existing canonical destinations are never overwritten. The iPhone backup is untouched.\n\n"
             f"Checklist preview:\n{replace_preview}\n\nContinue?",
             parent=self.window
         )
@@ -1162,12 +1183,13 @@ class BatchReplacementWindow:
             try:
                 if item.replacement_backup is not None:
                     raise RuntimeError("This website file has already been replaced.")
-                saved_original = replace_site_image(
+                new_path, saved_original = migrate_site_image(
                     item.site.path, candidate.record.path,
                     self.review.site_root, self.review.backup_root
                 )
                 item.replacement_backup = saved_original
-                successes.append((item.site.path.name, candidate.record.path.name))
+                item.replacement_new_path = new_path
+                successes.append((item.site.path.name, new_path.name))
                 save_review_session(
                     self.review.site_root, self.review.backup_root, self.review.items,
                     self.review.site_failures, self.review.backup_failures,
