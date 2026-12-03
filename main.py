@@ -332,7 +332,7 @@ def load_review_session(site_root: Path, backup_root: Path):
                 decision = "pending"
         replacement_backup = entry.get("replacement_backup")
         if replacement_backup:
-            replacement_backup = Path(replacement_backup).resolve()
+            replacement_backup = checked_path(replacement_backup, site_root)
         items.append(ReviewItem(
             site=site_record,
             candidates=candidates,
@@ -810,7 +810,13 @@ class ReviewWindow:
         except OSError as exc:
             messagebox.showerror(APP_TITLE, f"Could not write report:\n{exc}", parent=self.window)
             return False
-        self._autosave_session()
+        if not self._autosave_session():
+            messagebox.showwarning(
+                APP_TITLE,
+                "The mapping log was saved, but the review session could not be autosaved. "
+                "Check the session file permissions.",
+                parent=self.window
+            )
         confirmed = sum(item.decision == "confirmed" for item in self.items)
         pending = sum(item.decision == "pending" for item in self.items)
         self.status_var.set(f"Saved {confirmed} confirmed mappings to {report}")
@@ -826,14 +832,15 @@ class ReviewWindow:
                 parent=self.window
             ):
                 return
-        if self.dirty:
-            answer = messagebox.askyesnocancel(APP_TITLE,
-                "You have unsaved review decisions. Save the mapping log before closing?",
-                parent=self.window)
-            if answer is None:
-                return
-            if answer and not self._save():
-                return
+        answer = messagebox.askyesnocancel(
+            APP_TITLE,
+            "Save the plain-text mapping log before closing? Your review session is already autosaved.",
+            parent=self.window
+        )
+        if answer is None:
+            return
+        if answer and not self._save():
+            return
         self.window.destroy()
 
 
