@@ -761,8 +761,8 @@ class ReviewWindow:
                                   values=(self._item_status(item), len(item.candidates)))
 
     def _item_status(self, item):
-        if item.replacement_backup:
-            return "REPLACED"
+        if item.replacement_new_path:
+            return "MIGRATED"
         return "CONFIRMED" if item.decision == "confirmed" else (
             "UNMATCHED" if item.decision == "unmatched" else item.suggestion)
 
