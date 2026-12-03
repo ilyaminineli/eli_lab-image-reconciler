@@ -52,6 +52,7 @@ class ReviewItem:
     selected_index: int = 0
     decision_candidate_index: Optional[int] = None
     replacement_backup: Optional[Path] = None
+    replacement_new_path: Optional[Path] = None
 
 
 def iter_images(root: Path):
@@ -95,6 +96,11 @@ def relative_name(path: Path, root: Path) -> str:
         return path.relative_to(root).as_posix()
     except ValueError:
         return path.name
+
+
+def canonical_site_path(site_path: Path, original_path: Path) -> Path:
+    """Use the original iPhone filename stem with the legacy website extension."""
+    return site_path.with_name(f"{original_path.stem}{site_path.suffix}")
 
 
 def display_names(paths: list[Path], root: Path) -> dict[Path, str]:
@@ -148,22 +154,14 @@ def build_review_items(site_records: list[ImageRecord], backup_records: list[Ima
     return items
 
 
-def batch_replacement_entries(items: list[ReviewItem]):
-    """Return un-replaced, supported in-range or manually confirmed image matches.
-
-    Pending rows use the currently selected candidate when it is in range,
-    otherwise their best-ranked in-range candidate. Confirmed rows always use
-    the explicitly confirmed candidate.
-    """
-    entries = []
+def batch_replacement_plan(items: list[ReviewItem]):
+    """Return collision-free migrations and an exclusion list."""
+    proposed = []
     for item in items:
-        if item.replacement_backup or item.decision == "unmatched":
+        if item.replacement_new_path or item.replacement_backup or item.decision == "unmatched":
             continue
-        if item.site.path.suffix.lower() not in TARGET_FORMATS:
+        if item.site.path.suffix.lower() not in TARGET_FORMATS or not item.site.path.is_file():
             continue
-        if not item.site.path.is_file():
-            continue
-
         candidate_index = None
         category = item.suggestion
         if item.decision == "confirmed":
@@ -175,18 +173,36 @@ def batch_replacement_entries(items: list[ReviewItem]):
                 candidate_index = item.selected_index
             else:
                 candidate_index = next(
-                    (index for index, candidate in enumerate(item.candidates)
-                     if candidate.in_range),
+                    (index for index, candidate in enumerate(item.candidates) if candidate.in_range),
                     None
                 )
         if candidate_index is None or not (0 <= candidate_index < len(item.candidates)):
             continue
-        if not item.candidates[candidate_index].record.path.is_file():
+        original_path = item.candidates[candidate_index].record.path
+        if not original_path.is_file():
             continue
-        entries.append((item, candidate_index, category))
+        proposed.append((item, candidate_index, category,
+                         canonical_site_path(item.site.path, original_path)))
 
+    destination_counts = Counter(str(row[3]).casefold() for row in proposed)
+    entries, conflicts = [], []
+    for item, candidate_index, category, destination in proposed:
+        reason = None
+        if destination != item.site.path and destination.exists():
+            reason = f"Destination already exists: {destination.name}"
+        elif destination_counts[str(destination).casefold()] > 1:
+            reason = f"Multiple website assets would produce {destination.name}"
+        if reason:
+            conflicts.append((item, candidate_index, reason))
+        else:
+            entries.append((item, candidate_index, category))
     entries.sort(key=lambda row: str(row[0].site.path).casefold())
-    return entries
+    return entries, conflicts
+
+
+def batch_replacement_entries(items: list[ReviewItem]):
+    """Compatibility helper returning only collision-free rows."""
+    return batch_replacement_plan(items)[0]
 
 
 def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
@@ -211,7 +227,7 @@ def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
     ]
     for item in confirmed:
         candidate = item.candidates[item.decision_candidate_index]
-        lines.append(f"{item.site.path.name} - {candidate.record.path.name}")
+        lines.append(f"{item.site.path.name} - {canonical_site_path(item.site.path, candidate.record.path).name}")
 
     lines.extend(["", "PENDING REVIEW (suggestions only; not confirmed)", "-" * 72])
     for item in pending:
@@ -247,12 +263,13 @@ def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
         "", "Only CONFIRMED MAPPINGS should be used as approved filename replacements.",
         "Review suggestions are not confirmed matches.",
     ])
-    replaced = [item for item in confirmed if item.replacement_backup]
-    lines.extend(["", "WEBSITE CONTENT REPLACEMENTS", "-" * 72])
-    for item in replaced:
+    migrated = [item for item in confirmed if item.replacement_new_path]
+    lines.extend(["", "WEBSITE FILE MIGRATIONS", "-" * 72])
+    for item in migrated:
         candidate = item.candidates[item.decision_candidate_index]
-        lines.append(f"{item.site.path.name} <= {candidate.record.path.name}")
-        lines.append(f"    Previous website file backup: {item.replacement_backup.name}")
+        lines.append(f"{item.site.path.name} -> {item.replacement_new_path.name}")
+        lines.append(f"    iPhone source: {candidate.record.path.name}")
+        lines.append(f"    Archived legacy file: {item.replacement_backup.name if item.replacement_backup else 'Not available'}")
 
     site_name_counts = Counter(item.site.path.name for item in items)
     backup_name_counts = Counter(
@@ -289,6 +306,23 @@ def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
                     relative_name(item.replacement_backup, site_root)
                     if item.replacement_backup else None
                 ),
+                "replacement_filename": (
+                    item.replacement_new_path.name if item.replacement_new_path
+                    else canonical_site_path(
+                        item.site.path,
+                        item.candidates[item.decision_candidate_index].record.path
+                    ).name
+                ),
+                "replacement_relative_path": (
+                    relative_name(item.replacement_new_path, site_root)
+                    if item.replacement_new_path else relative_name(
+                        canonical_site_path(
+                            item.site.path,
+                            item.candidates[item.decision_candidate_index].record.path
+                        ), site_root
+                    )
+                ),
+                "migration_status": "migrated" if item.replacement_new_path else "pending",
             }
             for item in confirmed
         ],
@@ -360,6 +394,7 @@ def save_review_session(site_root: Path, backup_root: Path, items: list[ReviewIt
                 "selected_index": item.selected_index,
                 "decision_candidate_index": item.decision_candidate_index,
                 "replacement_backup": str(item.replacement_backup) if item.replacement_backup else None,
+                "replacement_new_path": str(item.replacement_new_path) if item.replacement_new_path else None,
                 "candidates": [
                     {
                         "path": str(candidate.record.path),
@@ -450,6 +485,9 @@ def load_review_session(site_root: Path, backup_root: Path):
         replacement_backup = entry.get("replacement_backup")
         if replacement_backup:
             replacement_backup = checked_path(replacement_backup, site_root)
+        replacement_new_path = entry.get("replacement_new_path")
+        if replacement_new_path:
+            replacement_new_path = checked_path(replacement_new_path, site_root)
         items.append(ReviewItem(
             site=site_record,
             candidates=candidates,
@@ -458,6 +496,7 @@ def load_review_session(site_root: Path, backup_root: Path):
             selected_index=selected,
             decision_candidate_index=confirmed_index,
             replacement_backup=replacement_backup,
+            replacement_new_path=replacement_new_path,
         ))
     return {
         "items": items,
@@ -469,13 +508,9 @@ def load_review_session(site_root: Path, backup_root: Path):
     }
 
 
-def replace_site_image(site_path: Path, backup_path: Path,
-                       site_root: Path, backup_root: Path) -> Path:
-    """Replace a website asset's image content, preserving its filename and extension.
-
-    A copy of the previous website asset is saved under
-    .jihanki-reconciler-backups before any replacement is attempted.
-    """
+def migrate_site_image(site_path: Path, backup_path: Path,
+                       site_root: Path, backup_root: Path) -> tuple[Path, Path]:
+    """Create the canonical-name website asset and archive the legacy website file."""
     site_path = site_path.resolve()
     backup_path = backup_path.resolve()
     site_root = site_root.resolve()
@@ -487,34 +522,31 @@ def replace_site_image(site_path: Path, backup_path: Path,
         raise ValueError("The selected files are not inside the chosen source folders.") from exc
     if not site_path.is_file() or not backup_path.is_file():
         raise FileNotFoundError("The website asset or selected iPhone original no longer exists.")
+
     target_format = TARGET_FORMATS.get(site_path.suffix.lower())
     if target_format is None:
         raise ValueError(
-            f"Replacing {site_path.suffix or 'extensionless'} website assets is not supported. "
+            f"Renaming {site_path.suffix or 'extensionless'} website assets is not supported. "
             "Supported target formats: JPG, PNG, WebP, TIFF and BMP."
         )
+    destination = canonical_site_path(site_path, backup_path)
+    if destination != site_path and destination.exists():
+        raise FileExistsError(f"Canonical destination already exists: {destination}")
 
-    backup_relative = site_path.relative_to(site_root)
-    backup_folder = site_root / REPLACEMENT_BACKUP_DIR / backup_relative.parent
-    backup_folder.mkdir(parents=True, exist_ok=True)
-    saved_original = backup_folder / backup_relative.name
-    if saved_original.exists():
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        saved_original = backup_folder / f"{backup_relative.stem}.before-{stamp}{backup_relative.suffix}"
-        counter = 2
-        while saved_original.exists():
-            saved_original = backup_folder / (
-                f"{backup_relative.stem}.before-{stamp}-{counter}{backup_relative.suffix}"
-            )
-            counter += 1
+    legacy_relative = site_path.relative_to(site_root)
+    archive_dir = site_root / REPLACEMENT_BACKUP_DIR / legacy_relative.parent
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    archived_legacy = archive_dir / legacy_relative.name
+    if archived_legacy.exists():
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        archived_legacy = archive_dir / f"{legacy_relative.stem}.before-{stamp}{legacy_relative.suffix}"
 
     temp_path = None
+    archived = False
+    destination_created = False
     try:
-        # Preserve the old site file before creating replacement bytes.
-        shutil.copy2(site_path, saved_original)
-
         with tempfile.NamedTemporaryFile(
-            "wb", dir=site_path.parent, prefix=".jihanki-replacement-",
+            "wb", dir=site_path.parent, prefix=".jihanki-migration-",
             suffix=site_path.suffix, delete=False
         ) as temp_file:
             temp_path = Path(temp_file.name)
@@ -526,7 +558,6 @@ def replace_site_image(site_path: Path, backup_path: Path,
             source_info = dict(source.info)
 
             if source_format == target_format:
-                # Exact format match: preserve the iPhone original byte-for-byte.
                 shutil.copy2(backup_path, temp_path)
             else:
                 image = oriented
@@ -535,15 +566,15 @@ def replace_site_image(site_path: Path, backup_path: Path,
                 if icc_profile and target_format in {"JPEG", "PNG", "WEBP", "TIFF"}:
                     save_options["icc_profile"] = icc_profile
                 if target_format in {"JPEG", "PNG", "WEBP", "TIFF"}:
-                    # Pixels were normalized via exif_transpose; reset the orientation
-                    # tag so viewers do not rotate the converted image a second time.
                     exif_data = source.getexif()
                     if exif_data:
                         exif_data[274] = 1
                         save_options["exif"] = exif_data.tobytes()
 
                 if target_format == "JPEG":
-                    if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
+                    if image.mode in {"RGBA", "LA"} or (
+                        image.mode == "P" and "transparency" in image.info
+                    ):
                         rgba = image.convert("RGBA")
                         background = Image.new("RGB", rgba.size, (255, 255, 255))
                         background.paste(rgba, mask=rgba.getchannel("A"))
@@ -565,29 +596,26 @@ def replace_site_image(site_path: Path, backup_path: Path,
                     image = image.convert("RGB")
                 image.save(temp_path, format=target_format, **save_options)
 
-        os.replace(temp_path, site_path)
+        # Archive legacy bytes before the canonical file is made visible.
+        shutil.copy2(site_path, archived_legacy)
+        archived = True
+        os.replace(temp_path, destination)
         temp_path = None
+        destination_created = True
+        if destination != site_path:
+            site_path.unlink()
+
     except Exception:
-        # If the conversion/copy failed, restore the pre-operation file from its backup.
-        if saved_original.exists():
-            restore_temp = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    "wb", dir=site_path.parent, prefix=".jihanki-restore-",
-                    suffix=site_path.suffix, delete=False
-                ) as stream:
-                    restore_temp = Path(stream.name)
-                shutil.copy2(saved_original, restore_temp)
-                os.replace(restore_temp, site_path)
-            finally:
-                if restore_temp and restore_temp.exists():
-                    restore_temp.unlink(missing_ok=True)
+        if destination_created and destination != site_path and destination.exists():
+            destination.unlink()
+        if archived and archived_legacy.exists():
+            archived_legacy.unlink()
         raise
     finally:
         if temp_path and temp_path.exists():
             temp_path.unlink(missing_ok=True)
 
-    return saved_original
+    return destination, archived_legacy
 
 
 class PreviewPanel(ttk.LabelFrame):
