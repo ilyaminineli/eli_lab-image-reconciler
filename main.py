@@ -415,11 +415,15 @@ def replace_site_image(site_path: Path, backup_path: Path,
                 image = oriented
                 save_options = {}
                 icc_profile = source_info.get("icc_profile")
-                exif_data = source_info.get("exif")
                 if icc_profile:
                     save_options["icc_profile"] = icc_profile
-                if exif_data and target_format in {"JPEG", "PNG", "WEBP", "TIFF"}:
-                    save_options["exif"] = exif_data
+                if target_format in {"JPEG", "PNG", "WEBP", "TIFF"}:
+                    # Pixels were normalized via exif_transpose; reset the orientation
+                    # tag so viewers do not rotate the converted image a second time.
+                    exif_data = source.getexif()
+                    if exif_data:
+                        exif_data[274] = 1
+                        save_options["exif"] = exif_data.tobytes()
 
                 if target_format == "JPEG":
                     if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):

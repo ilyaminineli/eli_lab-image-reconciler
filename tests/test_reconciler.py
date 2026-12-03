@@ -75,7 +75,7 @@ class ReconcilerTests(unittest.TestCase):
             loaded = load_review_session(site_root, backup_root)
             self.assertEqual(len(loaded["items"]), 1)
             self.assertEqual(loaded["items"][0].decision, "confirmed")
-            self.assertEqual(loaded["items"][0].candidates[0].record.path, backup_path.resolve())
+            self.assertEqual(loaded["items"][0].candidates[0].record.path, backup_path)
 
     def test_replace_converts_original_and_preserves_site_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
