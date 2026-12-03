@@ -222,7 +222,7 @@ def write_report(site_root: Path, backup_root: Path, items: list[ReviewItem],
                          f"[{item.suggestion}; pHash={candidate.phash_distance}; "
                          f"dHash={candidate.dhash_distance}]")
         else:
-            lines.append(f"{site_labels[item.site.path]} - [NO CANDIDATES]")
+            lines.append(f"{item.site.path.name} - [NO CANDIDATES]")
 
     lines.extend(["", "MARKED UNMATCHED", "-" * 72])
     lines.extend(item.site.path.name for item in unmatched)
@@ -1092,11 +1092,11 @@ class BatchReplacementWindow:
             replace_preview += f"\n… and {len(selected_entries) - 10} more"
         answer = messagebox.askyesno(
             APP_TITLE,
-            f"You are about to replace {len(selected_entries)} website image(s).\\n\\n"
+            f"You are about to replace {len(selected_entries)} website image(s).\n\n"
             "Each existing website file will first be copied to "
-            f"{REPLACEMENT_BACKUP_DIR}/. Filenames and extensions will remain unchanged.\\n"
-            "The iPhone backup will never be modified.\\n\\n"
-            f"Checklist preview:\\n{replace_preview}\\n\\nContinue?",
+            f"{REPLACEMENT_BACKUP_DIR}/. Filenames and extensions will remain unchanged.\n"
+            "The iPhone backup will never be modified.\n\n"
+            f"Checklist preview:\n{replace_preview}\n\nContinue?",
             parent=self.window
         )
         if not answer:
@@ -1219,8 +1219,8 @@ class BatchReplacementWindow:
                     else:
                         messagebox.showinfo(
                             APP_TITLE,
-                            f"Batch replacement completed successfully.\\n\\n"
-                            f"Replaced: {len(successes)}\\n"
+                            f"Batch replacement completed successfully.\n\n"
+                            f"Replaced: {len(successes)}\n"
                             f"Updated report: {report}",
                             parent=self.window
                         )
